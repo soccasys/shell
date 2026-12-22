@@ -132,6 +132,7 @@ impl JobTable {
                         job.status = JobStatus::Running;
                     }
                 }
+                #[allow(unreachable_patterns)]
                 Ok(_) => {}
             }
         }
