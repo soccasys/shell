@@ -1,5 +1,6 @@
 //! POSIX background & stopped job tracking (`FR-5`).
 
+use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
@@ -87,6 +88,23 @@ impl JobTable {
             self.next_id = 1;
         }
         Some(job)
+    }
+
+    /// Forward `SIGHUP` to every active tracked job process group (plus `SIGCONT` to stopped jobs
+    /// so they wake up and handle `SIGHUP` instead of remaining orphaned on SSH disconnect).
+    pub fn notify_jobs_on_sighup(&self) {
+        for job in &self.jobs {
+            match job.status {
+                JobStatus::Running => {
+                    let _ = killpg(job.pgid, Signal::SIGHUP);
+                }
+                JobStatus::Stopped => {
+                    let _ = killpg(job.pgid, Signal::SIGHUP);
+                    let _ = killpg(job.pgid, Signal::SIGCONT);
+                }
+                JobStatus::Done(_) => {}
+            }
+        }
     }
 
     /// Non-blocking reap of all background/stopped child status changes.

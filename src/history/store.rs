@@ -1278,6 +1278,11 @@ impl HistoryStore {
             .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?)
     }
 
+    /// Best-effort passive WAL checkpoint called during graceful shutdown (`SIGHUP`/`SIGTERM`/exit).
+    pub fn checkpoint_passive(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+
     /// Collect row counts, timestamp bounds, and on-disk `.db` + `.db-wal` byte sizes (`history stats`).
     pub fn stats(&self) -> Result<HistoryStats, HistoryError> {
         let commands_count: i64 = self

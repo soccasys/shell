@@ -20,7 +20,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use crate::complete::{PathCommandIndex, complete_at_cursor};
 use crate::config::Config;
-use crate::exec::ShellState;
+use crate::exec::{ShellState, pending_termination_signal};
 use crate::history::{
     HistoryStore, RecentCommand, ScopeFilter, canonical_dir_string, find_git_root, now_epoch_ms,
 };
@@ -37,6 +37,8 @@ use crate::tui::render::{draw_inline, draw_modal};
 pub enum PromptTurnOutcome {
     Execute(String),
     Exit,
+    /// Interrupted cleanly by `SIGHUP` or `SIGTERM` (raw mode & viewport already restored).
+    Signal(i32),
 }
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -203,23 +205,41 @@ pub fn run_prompt_turn(
             })?;
         }
 
-        // Wait for input (poll briefly only while async Git dirty check is still in flight; zero idle wakeups once settled).
-        if let Some(rx) = &git_rx {
-            if let Ok(updated) = rx.try_recv() {
-                app.ctx.git = Some(updated);
-                git_rx = None;
-                continue;
+        // Check for graceful termination signal (SIGHUP / SIGTERM) before waiting.
+        if let Some(sig) = pending_termination_signal() {
+            if modal_term.take().is_some() {
+                guard.leave_alt()?;
             }
-            if !event::poll(Duration::from_millis(15))? {
-                if let Ok(updated) = rx.try_recv() {
+            clear_inline_region(&mut inline_term, inline_height)?;
+            drop(guard);
+            return Ok(PromptTurnOutcome::Signal(sig as i32));
+        }
+
+        // Poll with short timeout so SIGHUP/SIGTERM and async Git dirty updates are handled
+        // promptly while waking immediately (0 ms latency) on any keystroke.
+        let poll_ms = if git_rx.is_some() { 15 } else { 80 };
+        match event::poll(Duration::from_millis(poll_ms)) {
+            Ok(false) => {
+                if let Some(rx) = &git_rx
+                    && let Ok(updated) = rx.try_recv()
+                {
                     app.ctx.git = Some(updated);
                     git_rx = None;
                 }
                 continue;
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(true) => {}
         }
 
-        let ev = event::read()?;
+        let ev = match event::read() {
+            Ok(ev) => ev,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         let action = match ev {
             Event::Key(key) => app.handle_key(key),
             Event::Paste(text) => app.handle_paste(&text),

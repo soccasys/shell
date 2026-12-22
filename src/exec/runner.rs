@@ -13,7 +13,9 @@ use nix::unistd::{ForkResult, Pid, close, dup, dup2, execve, fork, pipe, setpgid
 use crate::config::{Config, HistoryConfig, PredictConfig, ProjectCommandsConfig};
 use crate::exec::builtins::{is_builtin, run_builtin};
 use crate::exec::jobs::{JobNotice, JobStatus, JobTable};
-use crate::exec::signals::{give_terminal_to, init_interactive_job_control, reset_child_signals};
+use crate::exec::signals::{
+    give_terminal_to, init_interactive_job_control, pending_termination_signal, reset_child_signals,
+};
 use crate::history::HistoryStore;
 use crate::lang::{
     AndOrList, AndOrOp, Command, ListItem, Pipeline, Program, Redir, RedirKind, ShellEnvView,
@@ -691,7 +693,17 @@ impl ShellState {
                     last_exit = 148; // 128 + SIGTSTP (20)
                     break;
                 }
-                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EINTR) => {
+                    if let Some(sig) = pending_termination_signal() {
+                        let _ = nix::sys::signal::killpg(pgid, sig);
+                        if sig == nix::sys::signal::Signal::SIGHUP {
+                            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGCONT);
+                        }
+                        last_exit = 128 + sig as i32;
+                        break;
+                    }
+                    continue;
+                }
                 Err(_) => break,
                 Ok(_) => {}
             }

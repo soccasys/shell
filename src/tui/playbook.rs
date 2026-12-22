@@ -1851,15 +1851,29 @@ pub fn run_playbook_editor_tui(
         term.draw(|f| draw_playbook_editor(f, &app))
             .map_err(|e| format!("draw failed: {e}"))?;
 
-        if let Some(rem) = app.toast_remaining()
-            && !event::poll(rem.min(Duration::from_millis(250)))
-                .map_err(|e| format!("event poll failed: {e}"))?
-        {
-            app.expire_toast_if_needed();
-            continue;
+        if crate::exec::pending_termination_signal().is_some() {
+            break;
         }
 
-        let ev = event::read().map_err(|e| format!("event read failed: {e}"))?;
+        let poll_dur = app
+            .toast_remaining()
+            .map(|rem| rem.min(Duration::from_millis(80)))
+            .unwrap_or_else(|| Duration::from_millis(80));
+        match event::poll(poll_dur) {
+            Ok(false) => {
+                app.expire_toast_if_needed();
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("event poll failed: {e}")),
+            Ok(true) => {}
+        }
+
+        let ev = match event::read() {
+            Ok(ev) => ev,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("event read failed: {e}")),
+        };
         let action = match ev {
             Event::Key(key) => {
                 let was_unsaved_confirm = matches!(app.modal, Some(EditorModal::ConfirmUnsavedQuit));

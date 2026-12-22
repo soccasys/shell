@@ -7,7 +7,9 @@ use clap::Parser;
 
 use shell::complete::PathCommandIndex;
 use shell::config::{CliArgs, Config};
-use shell::exec::{JobStatus, ShellState};
+use shell::exec::{
+    JobStatus, ShellState, install_termination_handlers, pending_termination_signal,
+};
 use shell::history::{
     HistoryStore, RecentCommand, canonical_dir_string, find_git_root, now_epoch_ms,
 };
@@ -60,6 +62,7 @@ fn main() -> Result<ExitCode> {
 
     // Interactive REPL with inline `ratatui` prompt (`FR-6`–`FR-24`).
     install_terminal_panic_hook();
+    install_termination_handlers();
     if !cfg.ephemeral {
         let _ = history.maybe_lazy_prune(now_epoch_ms(), &cfg.history, &cfg.predict);
     }
@@ -107,6 +110,13 @@ fn main() -> Result<ExitCode> {
 
         match outcome {
             PromptTurnOutcome::Exit => break,
+            PromptTurnOutcome::Signal(sig) => {
+                if sig == libc::SIGHUP {
+                    state.jobs.notify_jobs_on_sighup();
+                }
+                history.checkpoint_passive();
+                return Ok(ExitCode::from(((128 + sig) & 0xFF) as u8));
+            }
             PromptTurnOutcome::Execute(raw_cmd) => {
                 if raw_cmd.trim().is_empty() {
                     last_duration_ms = None;
@@ -145,13 +155,23 @@ fn main() -> Result<ExitCode> {
                     let _ = history.maybe_lazy_prune(now_epoch_ms(), &cfg.history, &cfg.predict);
                 }
 
+                if let Some(sig) = pending_termination_signal() {
+                    if sig == nix::sys::signal::Signal::SIGHUP {
+                        state.jobs.notify_jobs_on_sighup();
+                    }
+                    history.checkpoint_passive();
+                    return Ok(ExitCode::from(((128 + sig as i32) & 0xFF) as u8));
+                }
+
                 if let Some(code) = state.exit_requested {
+                    history.checkpoint_passive();
                     return Ok(ExitCode::from((code & 0xFF) as u8));
                 }
             }
         }
     }
 
+    history.checkpoint_passive();
     Ok(ExitCode::from((state.last_status & 0xFF) as u8))
 }
 
