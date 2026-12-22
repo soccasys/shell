@@ -237,3 +237,61 @@ fn portable_seed_export_pipes_cleanly_into_remote_history_import_seed() {
     assert!(imp2.status.success());
     assert!(String::from_utf8_lossy(&imp2.stdout).contains("imported 0 seed commands and 0 global transitions"));
 }
+
+#[test]
+fn export_dir_filter_scopes_strictly_to_subtrees_and_playbook_checks_tty() {
+    use shell::config::Config;
+    use shell::history::{HistoryStore, canonical_dir_string, now_epoch_ms};
+
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("subtree.db");
+    let infra_root = tmp.path().join("infra");
+    let infra_sub = infra_root.join("k8s");
+    let other_dir = tmp.path().join("frontend");
+    fs::create_dir_all(&infra_sub).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let cfg = Config::default_for_tests(db.clone());
+    let mut store = HistoryStore::open(&db).unwrap();
+    let now = now_epoch_ms();
+    let infra_sub_canon = canonical_dir_string(&infra_sub);
+    let other_canon = canonical_dir_string(&other_dir);
+
+    for i in 0..3 {
+        let t = now - 30_000 + i * 2_000;
+        let r1 = store
+            .record_command("s1", t, &infra_sub_canon, None, "kubectl get pods", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap()
+            .unwrap();
+        store
+            .record_command("s1", t + 500, &infra_sub_canon, None, "kubectl describe pod app", 0, 10, &[r1], &cfg.history, &cfg.predict)
+            .unwrap();
+        store
+            .record_command("s1", t + 1000, &other_canon, None, "npm run dev", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap();
+    }
+    drop(store);
+
+    // Export --seed filtered to `infra/` subtree must include `infra/k8s` commands and exclude `frontend/`.
+    let cmd = format!(
+        "history export --seed --dir {} --min-count 2",
+        infra_root.display()
+    );
+    let out = Command::new(shell_bin())
+        .args(["--no-rc", "--history-db", &db.display().to_string(), "-c", &cmd])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("kubectl get pods"));
+    assert!(stdout.contains("kubectl describe pod app"));
+    assert!(!stdout.contains("npm run dev"));
+
+    // Non-interactive `history playbook` fails fast with a clear TTY hint.
+    let pb_out = Command::new(shell_bin())
+        .args(["--no-rc", "--history-db", &db.display().to_string(), "-c", "history playbook"])
+        .output()
+        .unwrap();
+    assert!(!pb_out.status.success());
+    assert!(String::from_utf8_lossy(&pb_out.stderr).contains("interactive terminal"));
+}

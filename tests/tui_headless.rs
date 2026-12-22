@@ -214,3 +214,118 @@ fn renders_completion_drawer_fuzzy_modal_help_modal_and_narrow_tiny_guards() {
     assert!(help_text.contains("history export --project"));
     assert_no_ansi16_colors(&help_buf);
 }
+
+#[test]
+fn playbook_editor_tui_supports_add_validate_import_reorder_delete_and_unsaved_guard() {
+    use shell::project::{ExportCommandStat, ExportTransitionStat, PlaybookDocument};
+    use shell::tui::{EditorAction, EditorTab, PlaybookEditorApp, draw_playbook_editor};
+
+    let hist_cmds = vec![
+        ExportCommandStat {
+            cmd: "cargo test --workspace".into(),
+            count: 14,
+        },
+        ExportCommandStat {
+            cmd: "docker compose up -d".into(),
+            count: 9,
+        },
+    ];
+    let hist_trs = vec![ExportTransitionStat {
+        prev_cmd: "cargo fmt --check".into(),
+        next_cmd: "cargo clippy".into(),
+        count: 7,
+        weight: 3.0,
+        on_fail: false,
+    }];
+
+    let mut app = PlaybookEditorApp::new(
+        ".shell/commands.toml".into(),
+        PlaybookDocument::default(),
+        hist_cmds,
+        hist_trs,
+    );
+
+    let render = |app: &PlaybookEditorApp, w: u16, h: u16| -> String {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_playbook_editor(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        assert_no_ansi16_colors(&buf);
+        buffer_to_string(&buf)
+    };
+
+    let empty_screen = render(&app, 100, 24);
+    assert!(empty_screen.contains("PLAYBOOK · .shell/commands.toml"));
+    assert!(empty_screen.contains("No commands yet"));
+
+    // Add command via `a` modal form, test live sanitizer rejection on invalid dir `../bad`, then fix.
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    for c in "cargo check".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // desc
+    for c in "Typecheck".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // dir
+    for c in "../escape".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let err_screen = render(&app, 100, 24);
+    assert!(err_screen.contains("invalid relative directory"));
+    assert!(app.doc.commands.is_empty());
+
+    // Clear bad dir and save valid command.
+    for _ in 0..9 {
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.doc.commands.len(), 1);
+    assert_eq!(app.doc.commands[0].cmd, "cargo check");
+    assert!(app.dirty);
+
+    // Import from history via `i` picker with `/` filter and `Space` multi-select.
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    let picker_screen = render(&app, 100, 24);
+    assert!(picker_screen.contains("IMPORT FROM HISTORY"));
+    assert!(picker_screen.contains("cargo test --workspace"));
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)); // check item 0
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.doc.commands.len(), 2);
+
+    // Reorder selected item down (`J`) and switch to Workflows tab (`2`) and import a workflow!
+    app.cmd_idx = 0;
+    app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+    assert_eq!(app.doc.commands[1].cmd, "cargo check");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(app.tab, EditorTab::Workflows);
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.doc.workflows.len(), 1);
+    assert_eq!(
+        app.doc.workflows[0].steps,
+        vec!["cargo fmt --check", "cargo clippy"]
+    );
+
+    let main_screen = render(&app, 100, 24);
+    assert!(main_screen.contains("[modified]"));
+    assert!(main_screen.contains("workflow-1"));
+
+    // Quitting while dirty opens unsaved changes confirmation; `s` requests Save.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        EditorAction::None
+    );
+    let unsaved_screen = render(&app, 100, 24);
+    assert!(unsaved_screen.contains("UNSAVED CHANGES"));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        EditorAction::Save
+    );
+
+    // Tiny resize guard renders cleanly without panicking.
+    let tiny = render(&app, 30, 8);
+    assert!(tiny.contains("Resize terminal"));
+}

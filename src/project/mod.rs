@@ -1,9 +1,12 @@
 //! Repository-bundled `.shell/commands.toml` playbooks: sanitization, monorepo discovery/merge,
 //! workflow transition compilation, and starter export (`FR-14`, `FR-15`).
 
+pub mod document;
 pub mod export;
 pub mod loader;
 pub mod sanitize;
+
+pub use document::{EditableCommand, EditableTransition, EditableWorkflow, PlaybookDocument};
 
 pub use export::{
     ExportCommandStat, ExportTransitionStat, SeedExportOptions, command_head,

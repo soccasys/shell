@@ -310,10 +310,11 @@ on_fail = false
   - Reject files exceeding `max_file_bytes` (default `64 KiB`; `512 KiB` for explicit `--seed` import) and cap total merged entries at `max_entries` (default `256` commands + `64` workflows + `512` transitions).
   - Reject any command or description containing NUL bytes, carriage returns (`\r`), ANSI/CSI/OSC escape sequences (`\x1b`), BiDi override characters, or C0/C1 control characters (other than harmless spaces/tabs or explicit `\n` inside valid multiline commands), defeating terminal-spoofing payloads.
   - Static playbook entries are **never** written to SQLite `commands` or `transitions` tables until the user explicitly executes them.
-- **Portable SSH Seed Export & Import (`FR-13`, `FR-15`):**
-  - `history export --project` extracts repo-local frequent commands and 2–3 step workflows into a starter `.shell/commands.toml`.
-  - `history export --seed [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` exports global, secret-redacted commands and transitions while automatically excluding commands containing host-specific absolute paths (`/home/`, `/Users/`, `/tmp/`, `/var/folders/`, `/mnt/`, `/media/`, `/Volumes/`).
+- **Portable SSH Seed Export, Subtree Filtering & Interactive Playbook Editor (`FR-13`, `FR-15`):**
+  - `history export --project [--dir <path>]...` extracts repo-local or canonical directory-subtree frequent commands and 2–3 step workflows into a starter `.shell/commands.toml`.
+  - `history export --seed [--dir <path>]... [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` exports global or canonical directory-subtree secret-redacted commands and transitions while automatically excluding commands containing host-specific absolute paths (`/home/`, `/Users/`, `/tmp/`, `/var/folders/`, `/mnt/`, `/media/`, `/Volumes/`).
   - `history import --seed [path|-]` parses, sanitizes, and idempotently seeds global SQLite `commands`, `unique_commands`, and order-1 exact+normalized `transitions` (capping imported weight at `3.0` so remote-host habits naturally take over).
+  - `history playbook [path | --global <name>]` launches the dedicated full-screen `ratatui` playbook editor (`src/tui/playbook.rs` backed by `PlaybookDocument` in `src/project/document.rs`) with `1 Commands` / `2 Workflows` / `3 Transitions` tabs, add/edit forms with live sanitizer validation, `i` multi-select history picker, `J`/`K` reordering, `d` delete confirmation, atomic temp+rename save (`Ctrl+S`), and unsaved-changes confirmation on `q`/`Esc`.
 
 ---
 

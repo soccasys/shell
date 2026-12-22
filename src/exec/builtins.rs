@@ -558,6 +558,7 @@ fn builtin_history(
     match args.first().map(String::as_str) {
         Some("import") => builtin_history_import(&args[1..], state, store),
         Some("export") => builtin_history_export(&args[1..], state, store),
+        Some("playbook") => builtin_history_playbook(&args[1..], state, store),
         Some("stats") => builtin_history_stats(store),
         Some("prune") => builtin_history_prune(&args[1..], state, store),
         Some("search") => {
@@ -705,53 +706,75 @@ fn builtin_history_export(
     let is_seed = args.iter().any(|a| a == "--seed");
     if !is_project && !is_seed {
         eprintln!(
-            "usage: history export --project [--out <path>]\n       history export --seed [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]"
+            "usage: history export --project [--dir <path>]... [--min-count <N>] [--out <path>]\n       history export --seed [--dir <path>]... [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]"
         );
         return BuiltinOutcome::code(2);
     }
 
+    let home = state.home_dir();
     let out_path = args
         .windows(2)
         .find(|w| w[0] == "--out")
-        .map(|w| PathBuf::from(&w[1]));
+        .map(|w| expand_tilde_str(&w[1], home.as_deref()));
 
-    let toml_text = if is_seed {
-        let mut opts = SeedExportOptions::default();
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--tools" if i + 1 < args.len() => {
-                    opts.tools = args[i + 1]
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    i += 2;
+    let mut dir_filters: Vec<String> = Vec::new();
+    let mut opts = SeedExportOptions::default();
+    let mut explicit_min_count: Option<i64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                let expanded = expand_tilde_str(&args[i + 1], home.as_deref());
+                let resolved = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    state.cwd.join(expanded)
+                };
+                dir_filters.push(canonical_dir_string(&resolved));
+                i += 2;
+            }
+            "--tools" if i + 1 < args.len() => {
+                opts.tools = args[i + 1]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            }
+            "--since" if i + 1 < args.len() => {
+                let raw = args[i + 1].trim_end_matches('d');
+                if let Ok(days) = raw.parse::<u64>() {
+                    opts.since_days = days;
                 }
-                "--since" if i + 1 < args.len() => {
-                    let raw = args[i + 1].trim_end_matches('d');
-                    if let Ok(days) = raw.parse::<u64>() {
-                        opts.since_days = days;
-                    }
-                    i += 2;
+                i += 2;
+            }
+            "--min-count" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<i64>() {
+                    let v = n.max(1);
+                    opts.min_count = v;
+                    explicit_min_count = Some(v);
                 }
-                "--min-count" if i + 1 < args.len() => {
-                    if let Ok(n) = args[i + 1].parse::<i64>() {
-                        opts.min_count = n.max(1);
-                    }
-                    i += 2;
-                }
-                "--include-host-paths" => {
-                    opts.include_host_paths = true;
-                    i += 1;
-                }
-                _ => {
-                    i += 1;
-                }
+                i += 2;
+            }
+            "--include-host-paths" => {
+                opts.include_host_paths = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
             }
         }
-        let now = crate::history::now_epoch_ms();
-        match store.export_global_seed_stats(now, opts.since_days, opts.min_count) {
+    }
+
+    let now = crate::history::now_epoch_ms();
+    let toml_text = if is_seed {
+        let stats_res = if !dir_filters.is_empty() {
+            store.export_subtree_stats(&dir_filters, now, opts.since_days, opts.min_count)
+        } else {
+            store.export_global_seed_stats(now, opts.since_days, opts.min_count)
+        };
+        match stats_res {
             Ok((cmds, trs)) => render_portable_seed(&cmds, &trs, &opts),
             Err(e) => {
                 eprintln!("history export --seed: {e}");
@@ -759,9 +782,15 @@ fn builtin_history_export(
             }
         }
     } else {
-        let cwd = canonical_dir_string(&state.cwd);
-        let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
-        match store.export_project_stats(&cwd, repo.as_deref()) {
+        let min_c = explicit_min_count.unwrap_or(2);
+        let stats_res = if !dir_filters.is_empty() {
+            store.export_subtree_stats(&dir_filters, now, 0, min_c)
+        } else {
+            let cwd = canonical_dir_string(&state.cwd);
+            let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
+            store.export_project_stats(&cwd, repo.as_deref())
+        };
+        match stats_res {
             Ok((cmds, trs)) => render_project_playbook(&cmds, &trs),
             Err(e) => {
                 eprintln!("history export --project: {e}");
@@ -787,6 +816,74 @@ fn builtin_history_export(
         print!("{toml_text}");
     }
     BuiltinOutcome::ok()
+}
+
+fn builtin_history_playbook(
+    args: &[String],
+    state: &ShellState,
+    store: &HistoryStore,
+) -> BuiltinOutcome {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!("history playbook: requires an interactive terminal (TTY)");
+        return BuiltinOutcome::code(1);
+    }
+
+    let home = state.home_dir();
+    let mut is_global = false;
+    let target_path: PathBuf = if let Some(pos) = args.iter().position(|a| a == "--global") {
+        is_global = true;
+        let name = match args.get(pos + 1) {
+            Some(n) if !n.trim().is_empty() => n.trim(),
+            _ => {
+                eprintln!("usage: history playbook [path | --global <name>]");
+                return BuiltinOutcome::code(2);
+            }
+        };
+        if name.contains('/') || name.contains("..") || name.contains('\0') {
+            eprintln!("history playbook: invalid global playbook name `{name}`");
+            return BuiltinOutcome::code(2);
+        }
+        let fname = if name.ends_with(".toml") {
+            name.to_string()
+        } else {
+            format!("{name}.toml")
+        };
+        state.project_commands_cfg.global_playbooks_dir.join(fname)
+    } else if let Some(path_arg) = args.first() {
+        let p = expand_tilde_str(path_arg, home.as_deref());
+        if p.is_absolute() {
+            p
+        } else {
+            state.cwd.join(p)
+        }
+    } else if let Some(root) = find_git_root(&state.cwd) {
+        root.join(crate::project::PLAYBOOK_REL_PATH)
+    } else {
+        state.cwd.join(crate::project::PLAYBOOK_REL_PATH)
+    };
+
+    // Load history picker candidates (global stats for --global playbooks, else current repo/cwd).
+    let (hist_cmds, hist_trs) = if is_global {
+        store
+            .export_global_seed_stats(crate::history::now_epoch_ms(), 180, 1)
+            .unwrap_or_default()
+    } else {
+        let cwd = canonical_dir_string(&state.cwd);
+        let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
+        let target_dir = repo.unwrap_or(cwd);
+        store
+            .export_subtree_stats(&[target_dir], crate::history::now_epoch_ms(), 0, 1)
+            .unwrap_or_default()
+    };
+
+    match crate::tui::run_playbook_editor_tui(&target_path, hist_cmds, hist_trs) {
+        Ok(()) => BuiltinOutcome::ok(),
+        Err(e) => {
+            eprintln!("history playbook: {e}");
+            BuiltinOutcome::code(1)
+        }
+    }
 }
 
 fn builtin_history_stats(store: &HistoryStore) -> BuiltinOutcome {

@@ -56,7 +56,7 @@ Developers spend hours every day repeating directory-specific workflows in a UNI
 - **FR-4 (Essential Built-In Commands):** `shell` must provide built-in implementations for:
   - Navigation & environment: `cd` (supporting `-`, `~`, `$OLDPWD`), `pwd`, `export`, `unset`, `set` (minimal POSIX flags such as `-e` / `+e`), `alias`, `unalias`, `source` / `.`.
   - Inspection & scripting primitives: `echo`, `printf`, `type`, `true`, `false`, `test` / `[`, `exit`.
-  - Job control & history: `jobs`, `fg`, `bg`, `history` (including `history import`, `history export --project`, `history stats`, `history prune [--vacuum]`, and `history search`).
+  - Job control & history: `jobs`, `fg`, `bg`, `history` (including `history import`, `history export --project|--seed`, `history playbook`, `history stats`, `history prune [--vacuum]`, and `history search`).
 - **FR-5 (Native TTY Execution & POSIX Job Control):**
   - Foreground commands must inherit the real host TTY directly with proper terminal foreground process group ownership (`tcsetpgrp`) so interactive applications (`vim`, `less`, `htop`, `ssh`, `sudo`, TUI programs) work identically to bash/zsh.
   - Background execution (`cmd &`), suspension (`Ctrl+Z` / `SIGTSTP`), interruption (`Ctrl+C` / `SIGINT` delivered only to the foreground process group, never killing the interactive shell), and resumption (`fg`, `bg`, `jobs`) must be supported cleanly.
@@ -147,9 +147,10 @@ stateDiagram-v2
     - Playbooks share one unified TOML format supporting **curated standalone commands** (`[[commands]]`), **curated workflow sequences** (`[[workflows]]`), and **portable weighted transitions** (`[[transitions]]`) that seed `Down`-arrow next-command transitions with a fixed low-weight prior.
     - Bundled entries are strictly **read-only suggestions**—never auto-executed on `cd`, never modifying environment variables, never persisted into the user's personal history until explicitly run, clearly badged (`project` or `playbook`), and strictly sanitized against control characters, terminal escape sequences, and oversized payloads.
     - Personal history always outranks bundled entries in `Up`, and repeated personal command sequences naturally outrank bundled workflow priors in `Down`.
-- **FR-15 (Playbook & Portable SSH Seed Export Helper):**
-  - Provide `history export --project [--out <path>]` to generate a starter `.shell/commands.toml` from already secret-redacted repository history and frequent 2–3 step sequences.
-  - Provide `history export --seed [--tools a,b,c] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` to emit a filtered, portable, host-path-stripped TOML seed (excluding `/home/...`, `/Users/...`, `/tmp/...` paths by default) ready to either save into `~/.config/shell/playbooks/` or pipe directly over SSH into `shell -c "history import --seed -"`.
+- **FR-15 (Playbook Authoring, Interactive TUI Editor & Portable SSH Seed Export):**
+  - Provide `history export --project [--dir <path>]... [--min-count <N>] [--out <path>]` to generate a starter `.shell/commands.toml` from already secret-redacted repository or subdirectory-subtree history and frequent 2–3 step sequences.
+  - Provide `history export --seed [--dir <path>]... [--tools a,b,c] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` to emit a filtered, portable, host-path-stripped TOML seed (optionally restricted to commands recorded under specific canonical directory subtrees) ready to either save into `~/.config/shell/playbooks/` or pipe directly over SSH into `shell -c "history import --seed -"`.
+  - Provide an interactive full-screen TUI playbook editor (`history playbook [path | --global <name>]`) with `Commands` / `Workflows` / `Transitions` tabs, add/edit/delete/reorder controls, an in-TUI history import picker (filter + multi-select from SQLite history), live sanitizer validation, atomic file saves, and unsaved-changes quit confirmation.
 
 ### 3.5 Interactive Inline TUI, Completion & Modals
 

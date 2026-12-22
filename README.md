@@ -66,10 +66,10 @@ history prune [--vacuum]           # Prune expired/excess rows and decayed trans
 history import --bash              # Idempotently import ~/.bash_history
 history import --zsh               # Idempotently import ~/.zsh_history
 history import --seed [path|-]     # Idempotently import portable TOML seed (supports stdin `-`)
-history export --project           # Print starter .shell/commands.toml from repo history
-history export --project --out .shell/commands.toml
-# Transfer filtered portable habits to a new SSH host (strips host-specific paths automatically):
-history export --seed --tools git,docker,systemctl,rg,tmux --since 90d \
+history export --project [--dir <subpath>] [--out .shell/commands.toml]
+history playbook [path | --global <name>]   # Interactive TUI editor for repo or global playbooks
+# Transfer filtered portable habits (optionally scoped to specific dir subtrees) to a new SSH host:
+history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubectl --since 90d \
   | ssh newbox 'shell -c "history import --seed -"'
 ```
 
@@ -120,18 +120,20 @@ history export --seed --tools git,docker,systemctl,rg,tmux --since 90d \
 │   │   └── import.rs              # Idempotent bash & zsh history importers
 │   ├── project/
 │   │   ├── mod.rs                 # Playbook exports
+│   │   ├── document.rs            # Editable PlaybookDocument with live validation & atomic save
 │   │   ├── sanitize.rs            # Strict control-char/ANSI/CR/BiDi/path sanitizer
-│   │   ├── loader.rs              # Mtime-cached ancestor-to-cwd .shell/commands.toml merger
-│   │   └── export.rs              # Starter .shell/commands.toml generator
+│   │   ├── loader.rs              # Mtime-cached ancestor-to-cwd & user-global playbook loader
+│   │   └── export.rs              # Starter .shell/commands.toml & portable SSH seed generators
 │   ├── predict/
 │   │   ├── mod.rs                 # Predictor exports
 │   │   ├── normalize.rs           # Subcommand & pipeline structural normalizer
-│   │   └── scorer.rs              # Multi-signal Markov scorer + project workflow Bayesian prior
+│   │   └── scorer.rs              # Multi-signal Markov scorer + project/playbook workflow priors
 │   └── tui/
 │       ├── mod.rs                 # TUI exports
 │       ├── app.rs                 # Pure PromptApp state machine & editing/navigation logic
 │       ├── render.rs              # Inline viewport, drawers, Ctrl+R & F1 modal rendering
 │       ├── inline.rs              # Dynamic Viewport::Inline host loop & panic/RAII hygiene
+│       ├── playbook.rs            # Interactive Playbook TUI editor (`history playbook`)
 │       ├── highlight.rs           # Live O(L) command syntax highlighter
 │       ├── prompt_worker.rs       # Fast .git/HEAD reader & bounded dirty-status thread
 │       ├── layout.rs              # Responsive breakpoints & unicode-width truncation helpers

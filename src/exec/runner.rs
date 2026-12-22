@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, close, dup, dup2, execve, fork, pipe, setpgid};
 
-use crate::config::{Config, HistoryConfig, PredictConfig};
+use crate::config::{Config, HistoryConfig, PredictConfig, ProjectCommandsConfig};
 use crate::exec::builtins::{is_builtin, run_builtin};
 use crate::exec::jobs::{JobNotice, JobStatus, JobTable};
 use crate::exec::signals::{give_terminal_to, init_interactive_job_control, reset_child_signals};
@@ -46,6 +46,7 @@ pub struct ShellState {
     pub shell_pgid: Option<Pid>,
     pub history_cfg: HistoryConfig,
     pub predict_cfg: PredictConfig,
+    pub project_commands_cfg: ProjectCommandsConfig,
 }
 
 impl ShellState {
@@ -88,6 +89,7 @@ impl ShellState {
             shell_pgid,
             history_cfg: cfg.history.clone(),
             predict_cfg: cfg.predict.clone(),
+            project_commands_cfg: cfg.project_commands.clone(),
         }
     }
 
@@ -771,6 +773,7 @@ impl ShellState {
                     shell_pgid: None,
                     history_cfg: self.history_cfg.clone(),
                     predict_cfg: self.predict_cfg.clone(),
+                    project_commands_cfg: self.project_commands_cfg.clone(),
                 };
                 let code = child_state.eval_source(sub_cmd, None);
                 let _ = std::io::stdout().flush();

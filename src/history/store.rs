@@ -851,6 +851,134 @@ impl HistoryStore {
         Ok((commands, transitions))
     }
 
+    /// Gather commands and transitions executed under one or more canonical directory subtrees
+    /// (`cwd == dir || cwd LIKE 'dir/%'`), supporting `history export --seed --dir <path>` and
+    /// `history export --project --dir <subdir>`.
+    pub fn export_subtree_stats(
+        &self,
+        dirs: &[String],
+        now_ms: i64,
+        since_days: u64,
+        min_count: i64,
+    ) -> Result<(Vec<ExportCommandStat>, Vec<ExportTransitionStat>), HistoryError> {
+        if dirs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let cutoff_ms = if since_days > 0 {
+            now_ms.saturating_sub((since_days as i64).saturating_mul(86_400_000))
+        } else {
+            0
+        };
+        let min_c = min_count.max(1);
+
+        let normalized_dirs: Vec<String> = dirs
+            .iter()
+            .map(|d| {
+                if d == "/" {
+                    "/".to_string()
+                } else {
+                    d.trim_end_matches('/').to_string()
+                }
+            })
+            .collect();
+
+        let matches_any_dir = |path: &str| -> bool {
+            normalized_dirs.iter().any(|root| {
+                if root == "/" {
+                    path.starts_with('/')
+                } else {
+                    path == root
+                        || (path.starts_with(root.as_str())
+                            && path.as_bytes().get(root.len()) == Some(&b'/'))
+                }
+            })
+        };
+
+        // Aggregate matching commands from `unique_commands` (scope_kind = 0 local dirs) for O(U) speed.
+        let mut cmd_counts: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope_key, cmd_raw, ok_run_count, last_ts_ms
+                 FROM unique_commands
+                 WHERE scope_kind = 0 AND ok_run_count > 0 AND last_ts_ms >= ?1",
+            )?;
+            let mut rows = stmt.query(params![cutoff_ms])?;
+            while let Some(r) = rows.next()? {
+                let dir: String = r.get(0)?;
+                if !matches_any_dir(&dir) {
+                    continue;
+                }
+                let cmd: String = r.get(1)?;
+                let cnt: i64 = r.get(2)?;
+                let ts: i64 = r.get(3)?;
+                let entry = cmd_counts.entry(cmd).or_insert((0, 0));
+                entry.0 += cnt;
+                entry.1 = entry.1.max(ts);
+            }
+        }
+
+        let mut commands: Vec<(ExportCommandStat, i64)> = cmd_counts
+            .into_iter()
+            .filter(|(_, (cnt, _))| *cnt >= min_c)
+            .map(|(cmd, (count, ts))| (ExportCommandStat { cmd, count }, ts))
+            .collect();
+        commands.sort_by(|a, b| b.0.count.cmp(&a.0.count).then_with(|| b.1.cmp(&a.1)));
+        commands.truncate(300);
+
+        // Aggregate matching local transitions (`scope_kind = 0`, order 1, exact mode).
+        let mut tr_counts: std::collections::HashMap<(String, String, bool), (i64, f64)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope_key, ctx_key, next_cmd, raw_count, decayed_count, prev_exit_ok
+                 FROM transitions
+                 WHERE scope_kind = 0 AND ctx_order = 1 AND ctx_mode = 0 AND last_ts_ms >= ?1",
+            )?;
+            let mut rows = stmt.query(params![cutoff_ms])?;
+            while let Some(r) = rows.next()? {
+                let dir: String = r.get(0)?;
+                if !matches_any_dir(&dir) {
+                    continue;
+                }
+                let prev: String = r.get(1)?;
+                let next: String = r.get(2)?;
+                let raw_c: i64 = r.get(3)?;
+                let w: f64 = r.get(4)?;
+                let exit_ok: i64 = r.get(5)?;
+                let entry = tr_counts
+                    .entry((prev, next, exit_ok == 0))
+                    .or_insert((0, 0.0));
+                entry.0 += raw_c;
+                entry.1 += w;
+            }
+        }
+
+        let mut transitions: Vec<ExportTransitionStat> = tr_counts
+            .into_iter()
+            .filter(|(_, (cnt, _))| *cnt >= min_c)
+            .map(|((prev_cmd, next_cmd, on_fail), (count, weight))| ExportTransitionStat {
+                prev_cmd,
+                next_cmd,
+                count,
+                weight,
+                on_fail,
+            })
+            .collect();
+        transitions.sort_by(|a, b| {
+            b.weight
+                .partial_cmp(&a.weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.count.cmp(&a.count))
+        });
+        transitions.truncate(300);
+
+        Ok((
+            commands.into_iter().map(|(c, _)| c).collect(),
+            transitions,
+        ))
+    }
+
     /// Gather portable global commands and transitions for `history export --seed`.
     pub fn export_global_seed_stats(
         &self,

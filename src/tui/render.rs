@@ -567,7 +567,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, app: &PromptApp) {
         ("Ctrl+C / Ctrl+D", "Clear prompt / exit shell on empty prompt"),
         ("BUILT-IN PLAYBOOK & HISTORY COMMANDS", ""),
         ("history import --bash|--zsh|--seed", "Seed global history & transitions (or pipe via stdin `-`)"),
-        ("history export --project|--seed", "Generate .shell/commands.toml or portable SSH seed TOML"),
+        ("history export --project|--seed", "Generate playbook or SSH seed (supports --dir <path>)"),
+        ("history playbook [--global <name>]", "Interactive TUI playbook editor with history picker"),
         ("history stats / prune [--vacuum]", "Inspect DB size & prune old commands / decayed transitions"),
         ("jobs / fg / bg", "Manage background & Ctrl+Z suspended jobs"),
     ];
