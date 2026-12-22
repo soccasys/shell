@@ -113,13 +113,13 @@ history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubect
 │   │   ├── runner.rs              # POSIX fork/exec/pipes/redirs/subshells/control flow
 │   │   ├── builtins.rs            # cd, export, alias, test, jobs/fg/bg, history import/export, etc.
 │   │   ├── jobs.rs                # Background & stopped job table + non-blocking reaping
-│   │   └── signals.rs             # Controlling-TTY tcsetpgrp handoff & signal hygiene
+│   │   └── signals.rs             # Controlling-TTY tcsetpgrp handoff & SIGHUP/SIGTERM handlers
 │   ├── history/
 │   │   ├── mod.rs                 # History exports
-│   │   ├── store.rs               # Bundled SQLite WAL store (0700/0600), transitions, fuzzy search
+│   │   ├── store.rs               # Bundled SQLite WAL store (0700/0600), transitions, retention, fuzzy search
 │   │   ├── hygiene.rs             # ignorespace & secret redaction (Skip/Scrub/Off)
 │   │   ├── git_root.rs            # Canonical realpath & upward .git root detection
-│   │   └── import.rs              # Idempotent bash & zsh history importers
+│   │   └── import.rs              # Idempotent bash, zsh & portable TOML seed importers
 │   ├── project/
 │   │   ├── mod.rs                 # Playbook exports
 │   │   ├── document.rs            # Editable PlaybookDocument with live validation & atomic save
@@ -144,7 +144,7 @@ history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubect
     ├── exec_integration.rs        # Real-binary pipelines, redirs, control flow & history CLI tests
     ├── tui_headless.rs            # Headless ratatui TestBackend inline drawer & modal tests
     ├── invariants_proptest.rs     # Proptest fuzzing of Core Invariants #1, #9, #10
-    ├── pty_e2e.rs                 # Real POSIX openpty interactive execution & Ctrl+D exit test
+    ├── pty_e2e.rs                 # Real POSIX openpty execution, Ctrl+D, SIGTERM & SIGHUP tests
     ├── concurrency_stress.rs      # Multi-thread & 8-process simultaneous SQLite WAL stress tests
     └── perf_benchmark.rs          # Opt-in 100k-row SQLite WAL latency, startup & VmRSS benchmark
 ```

@@ -41,19 +41,19 @@ flowchart TD
     Predict --> Project
 ```
 
-### Planned Module Responsibilities & Dependency Rules
+### Module Responsibilities & Dependency Rules
 
-| Planned Module | Responsibility | Forbidden Dependencies |
+| Module | Responsibility | Forbidden Dependencies |
 | :--- | :--- | :--- |
-| `main` / CLI bootstrap | Parse CLI flags, resolve layered config, dispatch `-c` / non-interactive stdin mode or interactive REPL loop, run `~/.config/shell/rc`, coordinate TTY handoff between inline TUI and foreground execution, install panic/signal terminal restoration hooks. | Must not embed SQL queries or raw `ratatui` widget drawing. |
-| `config` | Merge CLI flags, `SHELL_*` env vars, optional TOML config (`deny_unknown_fields`), and defaults; expand `~/`; validate bounds (drawer height, half-life, timeouts, redaction regexes, playbook caps). | No TTY, no `rusqlite`, no POSIX process syscalls. |
+| `main` / CLI bootstrap | Parse CLI flags, resolve layered config, dispatch `-c` / script / non-interactive stdin mode or interactive REPL loop, run `~/.config/shell/rc`, install panic & `SIGHUP`/`SIGTERM` termination handlers, coordinate TTY handoff between inline TUI and foreground execution, and trigger lazy history pruning & shutdown WAL checkpoint. | Must not embed SQL queries or raw `ratatui` widget drawing. |
+| `config` | Merge CLI flags, `SHELL_*` env vars, optional TOML config (`deny_unknown_fields`), and defaults; expand `~/`; validate bounds (drawer height, half-life, retention caps, timeouts, redaction regexes, playbook caps, prompt symbol). | No TTY, no `rusqlite`, no POSIX process syscalls. |
 | `lang` (`lexer`, `parser`, `ast`, `expand`) | Pure tokenization with exact UTF-8 byte spans (reused by live syntax highlighting and Tab completion), recursive-descent POSIX + `if`/`for`/`while` AST parser, multiline completeness detector, word/tilde/parameter/glob expander, and `$(...)` capture hook trait. | No `ratatui`, no `crossterm`, no `rusqlite`, no direct TTY control. |
-| `exec` (`runner`, `builtins`, `jobs`, `signals`) | Shell runtime state (env/shell vars, aliases, `$?`, `$!`, positional args, cwd), pipeline fd wiring (`pipe`, `dup2`), redirections & here-strings, built-in commands, POSIX process groups (`setpgid`, `tcsetpgrp`), background job table (`jobs`/`fg`/`bg`), and `SIGCHLD`/`SIGINT`/`SIGTSTP` handling. | No `ratatui` or `crossterm`. |
-| `history` (`store`, `hygiene`, `import`, `git_root`) | Bundled SQLite WAL store (`0700`/`0600`), schema migrations, canonical `realpath` & Git root resolution, `ignorespace` and secret-redaction filter, deduplicated per-dir/repo/global prefix queries, fuzzy search queries, and idempotent bash/zsh importers. | No `ratatui`, no `crossterm`, no process spawning. |
-| `project` (`loader`, `sanitize`, `export`) | Mtime-cached discovery and ancestor-to-cwd merging of `<repo-root>/.shell/commands.toml` through `<cwd>/.shell/commands.toml`, strict control-char/ANSI sanitization and size/entry caps, in-memory workflow transition compilation, and `history export --project` TOML generation. | No `ratatui`, no `crossterm`, no command execution, no SQLite writes. |
-| `predict` (`normalize`, `scorer`) | Pure command-head/subcommand normalizer, variable-order Markov backoff scorer ($n \in \{1,2,3\}$), scope blending (`dir > repo > global`) + project workflow Bayesian prior, exponential recency decay, exit-status conditioning, exit-127 candidate exclusion, and explainable `PredictionReason` generation. | No `ratatui`, no `crossterm`, no POSIX syscalls. |
-| `complete` | Syntactic cursor context analyzer (command vs. `$VAR` vs. path/redirection) and candidate generator (cached `$PATH` index, builtins, aliases, shell/env vars, filesystem glob/prefix paths with shell-safe quoting). | No `ratatui` rendering, no SQLite writes. |
-| `tui` (`app`, `render`, `layout`, `theme`, `highlight`, `inline`, `modals`) | Pure `PromptApp` state machine (`Editing`, `HistoryBrowse`, `PredictionBrowse`, `CompletionDrawer`, `FuzzySearchModal`, `HelpModal`) returning `PromptAction` intents; single-source true-color `theme` and CSS-inspired `layout`; live syntax span mapper; `Viewport::Inline` dynamic height driver + clean pre-exec commit/teardown; `Ctrl+R` and `F1` modals. | Must not execute shell commands or touch SQLite directly inside `app` / `render`. |
+| `exec` (`runner`, `builtins`, `jobs`, `signals`) | Shell runtime state (env/shell vars, aliases, `$?`, `$!`, positional args, cwd), pipeline fd wiring (`pipe`, `dup2`), redirections & here-strings, built-in commands, POSIX process groups (`setpgid`, `tcsetpgrp`), background job table (`jobs`/`fg`/`bg`, `SIGHUP` + `SIGCONT` cleanup), and async-signal-safe `SIGHUP`/`SIGTERM`/`SIGPIPE`/`SIGCHLD`/`SIGINT`/`SIGTSTP` handling. | No `ratatui` or `crossterm` outside the explicit `history playbook` TUI dispatch. |
+| `history` (`store`, `hygiene`, `import`, `git_root`) | Bundled SQLite WAL store (`0700`/`0600`, `BEGIN IMMEDIATE`, `busy_timeout = 2000 ms`, `unique_commands` index, bounded retention & incremental vacuum), canonical `realpath` & Git root resolution, `ignorespace` and secret-redaction filter, deduplicated prefix/fuzzy/subtree queries, and idempotent bash/zsh/seed importers. | No `ratatui`, no `crossterm`, no process spawning. |
+| `project` (`loader`, `sanitize`, `document`, `export`) | Mtime-cached discovery and ancestor-to-cwd merging of `.shell/commands.toml` plus user-global `~/.config/shell/playbooks/*.toml`, strict control-char/ANSI/BiDi sanitization and size/entry caps, workflow entry-step & transition compilation, editable `PlaybookDocument` with atomic save, and `--project` / `--seed` TOML generators. | No `ratatui`, no `crossterm`, no command execution, no SQLite writes. |
+| `predict` (`normalize`, `scorer`) | Pure command-head/subcommand normalizer, variable-order Markov backoff scorer ($n \in \{1,2,3\}$), scope blending (`dir > repo > global`) + project/playbook workflow Bayesian priors, exponential recency decay, exit-status conditioning, exit-127 candidate exclusion, and explainable `PredictionCandidate` generation. | No `ratatui`, no `crossterm`, no POSIX syscalls. |
+| `complete` | Syntactic cursor context analyzer (command vs. `$VAR` vs. path/redirection) and candidate generator (cached `$PATH` index, builtins, aliases, shell/env vars, filesystem prefix paths with shell-safe escaping). | No `ratatui` rendering, no SQLite writes. |
+| `tui` (`app`, `render`, `layout`, `theme`, `highlight`, `inline`, `playbook`, `prompt_worker`) | Pure `PromptApp` state machine (`Editing`, `HistoryBrowse`, `PredictionBrowse`, `CompletionDrawer`, `FuzzySearchModal`, `HelpModal`) returning `PromptAction` intents; dedicated `PlaybookEditorApp` (`history playbook`); single-source true-color `theme` and responsive `layout`; live syntax span mapper; bounded `std::thread` Git prompt worker; and dynamic `Viewport::Inline` / alternate-screen modal drivers. | Must not execute shell commands or touch SQLite directly inside `app`, `render`, or `PlaybookEditorApp`. |
 
 ---
 
@@ -76,7 +76,7 @@ flowchart TD
 - **Storage:** `rusqlite` (`bundled` feature, SQLite WAL mode, foreign keys enabled, forward-only embedded SQL migrations).
 - **POSIX Process & Signal APIs:** `nix` (safe wrappers for `fork`, `setpgid`, `tcsetpgrp`, `waitpid`, `pipe`, `dup2`, `killpg`, `sigaction`, `termios`), `libc`.
 - **CLI, Config & Serialization:** `clap` (derive), `serde`, `toml`.
-- **Pattern Matching & Path Utilities:** `regex` (configurable secret redaction patterns), `globset` (optional helper or lean internal POSIX glob matcher), `dirs` / XDG path resolution.
+- **Pattern Matching & Path Utilities:** `regex` (configurable secret redaction patterns); POSIX pathname globbing (`src/lang/expand.rs`) and XDG/`$HOME` path resolution (`src/config.rs`) are implemented directly with zero extra crates.
 - **Error Handling:** `thiserror` for typed module errors; `anyhow` strictly at the top-level binary boundary.
 - **Deliberately Excluded Heavy Dependencies:** Zero `tokio` async runtime, zero HTTP client/TLS stack, zero embedded terminal emulator (`vt100`/`alacritty_terminal`), zero external database daemon (`NFR-1`, `NFR-5`, `NFR-6`).
 
@@ -145,10 +145,10 @@ sequenceDiagram
 
 ### Execution & Process Safety Rules
 
-- **Interactive Signal Posture:** While the shell itself is initialized in interactive mode, `shell` ignores `SIGTTOU`, `SIGTTIN`, `SIGTSTP`, and `SIGQUIT` in the parent shell process (preventing background `tcsetpgrp` stops) and restores all signal dispositions to `SIG_DFL` inside every forked child before `execve`.
+- **Interactive Signal Posture:** While initialized in interactive mode, `shell` ignores `SIGTTOU`, `SIGTTIN`, `SIGTSTP`, `SIGQUIT`, `SIGINT`, and `SIGPIPE` in the parent shell process, installs async-signal-safe `sigaction` handlers (without `SA_RESTART`) for `SIGHUP` and `SIGTERM` recording into a lock-free `AtomicI32`, and resets all signal dispositions (`SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGPIPE`, `SIGCHLD`, `SIGHUP`, `SIGTERM`) back to `SIG_DFL` inside every forked child before `execve`.
 - **Single-Stage Builtin Fast Path vs. Pipeline Fork:** State-mutating builtins (`cd`, `export`, `unset`, `alias`, `unalias`, `set`, `source`, `fg`, `bg`, `exit`) execute in-process when run as a standalone simple command (saving/restoring redirected fds cleanly). When placed inside a pipeline or subshell `( ... )`, they execute inside a forked child so parent shell state is never corrupted.
 - **Job Table & Background Reaping:** Before rendering each prompt, `exec::jobs` polls `waitpid(-1, WNOHANG | WUNTRACED)` in a non-blocking loop to reap completed background jobs and print concise `[n] Done  <cmd>` notices directly to scrollback before drawing the next inline viewport.
-- **Process Cleanup on Exit:** On `SIGTERM`/`SIGHUP` or `exit`, restore original `termios`, release raw mode and bracketed paste, flush SQLite WAL checkpoint, and exit with the last `$?` (or explicit `exit N`).
+- **Graceful Termination & Job Cleanup (`SIGHUP`/`SIGTERM`):** When `SIGHUP` or `SIGTERM` arrives while waiting on a foreground pipeline, `wait_for_foreground` catches `EINTR`, forwards the signal to the foreground PGID (plus `SIGCONT` on `SIGHUP`), and reclaims TTY ownership. On `SIGHUP` (e.g., SSH disconnect), `JobTable::notify_jobs_on_sighup` forwards `SIGHUP` to every tracked running/stopped job PGID (plus `SIGCONT` to wake stopped jobs so none remain orphaned). Both inline and modal TUI loops unwind cleanly through RAII terminal guards (`termios`, raw mode, bracketed paste, cursor), run a passive SQLite WAL checkpoint, and exit with `128 + sig` (or explicit `exit N`).
 
 ---
 
@@ -255,7 +255,7 @@ To prevent multi-year unbounded disk growth—especially in `transitions`, which
 
 ### 5.3 Deduplicated `Up` History Query Strategy
 
-To guarantee `< 25 ms` p99 response even at `100,000+` rows (`NFR-2`), `Up` queries fetch candidates lazily in tier order (**personal `local`** → **repository-bundled `project`** (matching subdirectory entries first, then repo-wide entries) → **personal `repo`** → **personal `global`**) directly from the pre-deduplicated `unique_commands` table—eliminating full-table `GROUP BY` scans entirely. Empty prefixes walk `idx_unique_scope_ts` directly in $O(\text{limit})$, while typed prefixes use `PRIMARY KEY (scope_kind, scope_key, cmd_raw)` UTF-8 lexicographic range bounds (`cmd_raw >= ?prefix AND cmd_raw < ?prefix_upper`), achieving sub-millisecond p99 latency at 100,000 rows while preserving any matching project description as secondary metadata.
+To guarantee `< 25 ms` p99 response even at `100,000+` rows (`NFR-2`), `Up` queries fetch candidates lazily in tier order (**personal `local`** → **repository-bundled `project`** (matching subdirectory entries first, then repo-wide entries, including auto-registered workflow entry steps `steps[0]`) → **personal `repo`** → **personal `global`** → **user-global `playbook`** (`~/.config/shell/playbooks/*.toml`)) directly from the pre-deduplicated `unique_commands` table—eliminating full-table `GROUP BY` scans entirely. Empty prefixes walk `idx_unique_scope_ts` directly in $O(\text{limit})$, while typed prefixes use `PRIMARY KEY (scope_kind, scope_key, cmd_raw)` UTF-8 lexicographic range bounds (`cmd_raw >= ?prefix AND cmd_raw < ?prefix_upper`), achieving sub-millisecond p99 latency at 100,000 rows while preserving any matching project/playbook description as secondary metadata.
 
 ### 5.4 Bash & Zsh History Import (`FR-13`)
 
@@ -346,15 +346,15 @@ $$W(c \mid g, n, m, s) = w(k_{g,n,m,s}, c) \cdot e^{-\lambda (t_{\text{now}} - t
 
 $$P(c \mid g, n, m, s) = \frac{W(c \mid g, n, m, s)}{\alpha + \sum_{c'} W(c' \mid g, n, m, s)}$$
 
-3. Combine personal signals with the optional **project workflow prior** (`FR-14`) into the final candidate score $S(c)$ using configurable hierarchy weights ($\beta_{\text{local}} = 1.0$, $\beta_{\text{repo}} = 0.55$, $\beta_{\text{global}} = 0.25$), order weights ($\gamma_3 = 0.50$, $\gamma_2 = 0.35$, $\gamma_1 = 0.15$), and mode weights ($\mu_{\text{exact}} = 0.65$, $\mu_{\text{norm}} = 0.35$):
+3. Combine personal signals with the optional **project and global playbook workflow priors** (`FR-14`) into the final candidate score $S(c)$ using configurable hierarchy weights ($\beta_{\text{local}} = 1.0$, $\beta_{\text{repo}} = 0.55$, $\beta_{\text{global}} = 0.25$), order weights ($\gamma_3 = 0.50$, $\gamma_2 = 0.35$, $\gamma_1 = 0.15$), and mode weights ($\mu_{\text{exact}} = 0.65$, $\mu_{\text{norm}} = 0.35$):
 
-$$S(c) = \sum_{g} \sum_{n=1}^{3} \sum_{m \in \{\text{exact}, \text{norm}\}} \beta_g \cdot \gamma_n \cdot \mu_m \cdot P(c \mid g, n, m, s) \;+\; S_{\text{project}}(c \mid \text{ctx}, s)$$
+$$S(c) = \sum_{g} \sum_{n=1}^{3} \sum_{m \in \{\text{exact}, \text{norm}\}} \beta_g \cdot \gamma_n \cdot \mu_m \cdot P(c \mid g, n, m, s) \;+\; S_{\text{project}}(c \mid \text{ctx}, s) \;+\; S_{\text{playbook}}(c \mid \text{ctx}, s)$$
 
-   where compiled `[[workflows]]` steps (and `on_fail` edges when $s = 0$) contribute a fixed, non-decaying virtual observation count $w_0$ (default `prior_weight = 1.5`) scaled by $\beta_{\text{project}} = 0.45$ and smoothed against personal counts—ensuring that on Day 1 (zero personal transitions) curated team workflows rank #1 cleanly, while after a developer repeats a personal alternative $3+$ times their personal transitions smoothly outrank the bundled prior.
+   where compiled `[[workflows]]` steps (and `on_fail` edges when $s = 0$, plus `[[transitions]]` edges) contribute a fixed, non-decaying virtual observation count $w_0$ (default `prior_weight = 1.5`) scaled by $\beta_{\text{project}} = 0.45$ for repo `.shell/commands.toml` (and $0.55 \times \beta_{\text{project}}$ for user-global `~/.config/shell/playbooks/*.toml`) and smoothed against personal counts—ensuring that on Day 1 (zero personal transitions) curated team workflows rank #1 cleanly, while after a developer repeats a personal alternative $3+$ times their personal transitions smoothly outrank the bundled prior.
    *(If a user toggles scope via `Ctrl+G` to `local`, `project`, `repo`, or `global`, the score restricts strictly to that chosen scope.)*
 
-4. **Explainable Reason Metadata (`FR-7`):** Track the highest-contributing `(g, n, m, ctx)` or workflow term for each candidate $c$, deriving both a normalized display confidence percentage ($\text{conf}(c) = \frac{S(c)}{\sum_{c' \in \text{top}} S(c')}$) and a human-readable hint (e.g., `after git add · 68% · repo`, `after failed cargo test · 54% · local`, or `project · pre-commit`).
-5. **Cold-Start / Zero-Transition Fallback:** If zero transitions match prefix $P$ (or the session has not run a command yet), surface matching `[[commands]]` from the active project playbook first (tagged `project` + optional `desc`), followed by recency-decayed personal command frequency matching $P$ in `local → repo → global` order (`freq · local` / `freq · repo` / `freq · global`).
+4. **Explainable Reason Metadata (`FR-7`):** Track the highest-contributing `(g, n, m, ctx)` or workflow term for each candidate $c$, deriving both a normalized display confidence percentage ($\text{conf}(c) = \frac{S(c)}{\sum_{c' \in \text{top}} S(c')}$) and a human-readable hint (e.g., `after git add · 68% · repo`, `after failed cargo test · 54% · local`, `project · pre-commit · 72%`, or `playbook · ops · 50%`).
+5. **Cold-Start / Zero-Transition Fallback:** If zero transitions match prefix $P$ (or the session has not run a command yet), surface matching `[[commands]]` and auto-registered workflow entry steps (`steps[0]`, labeled `start <name> (<N> steps)`) from the active project playbook first, followed by recency-decayed personal command frequency in `local → repo → global` order (`freq · local` / `freq · repo` / `freq · global`), and finally user-global playbook commands (`playbook`).
 
 ### 6.3 Complexity & Latency Bounds (`NFR-2`)
 
@@ -379,8 +379,8 @@ flowchart LR
     Render -->|"ratatui Backend"| TTY["Host Terminal (or TestBackend)"]
 ```
 
-- **Pure State Boundary:** `PromptApp::handle_key` and `PromptApp::render` perform **zero** SQLite, filesystem, Git, or subprocess I/O. Every external lookup (`QueryHistory`, `QueryPredictions`, `QueryCompletions`, `QueryFuzzySearch`, `ExecuteCommand`) is returned as a typed `PromptAction` handled by the loop host—allowing full end-to-end headless testing with `ratatui::backend::TestBackend`.
-- **Zero-Idle-Wakeup Event Polling:** While waiting for user input, the loop blocks on `crossterm::event::read()` when no background `PromptWorker` update is pending; only while an async Git status check is in flight (bounded at `<= 50 ms`) does it poll with a short timeout to redraw the Git badge seamlessly without delaying the prompt.
+- **Pure State Boundary:** `PromptApp::handle_key` and `PromptApp::render` perform **zero** SQLite, filesystem, Git, or subprocess I/O. Every external lookup (`QueryUp`, `QueryDown`, `QueryGhost`, `QueryComplete`, `QueryFuzzy`, `Submit`) is returned as a typed `PromptAction` handled by the loop host—allowing full end-to-end headless testing with `ratatui::backend::TestBackend`.
+- **Signal-Responsive Bounded Event Polling:** Both the inline prompt loop (`tui::inline`) and playbook editor (`tui::playbook`) poll `crossterm::event::poll` with a short timeout (`15 ms` while an async Git dirty check is in flight, `80 ms` once settled) and handle `EINTR` cleanly so keystrokes wake immediately (`0 ms` added latency) while `SIGHUP`/`SIGTERM` trigger clean RAII terminal restoration within `<= 80 ms`.
 
 ### 7.2 Dynamic `Viewport::Inline` Lifecycle & Zero-Artifact Handoff
 
@@ -406,7 +406,7 @@ Following the exact design language of `../agent/src/theme.rs` and `../source/AR
 | Drawer header strip | `BG_SUBBAR` | `(18, 18, 22)` | 1-row drawer header (`HISTORY · local` / `NEXT · after git add` / `COMPLETE` + `Ctrl+G scope` hint) |
 | Focused / idle row | `BG_ROW_FOCUS` / `BG_ROW_IDLE` | `(34, 38, 52)` / `(26, 28, 36)` | Selected candidate row (paired with `┃` left rail) |
 | Primary / muted / ghost text | `FG_PRIMARY` / `FG_MUTED` / `FG_DIM` | `(226, 226, 232)` / `(142, 144, 156)` / `(84, 86, 98)` | Command text, right-aligned age/confidence metadata, dimmed inline ghost autosuggestion |
-| Semantic accents | `ACCENT_BLUE` / `ACCENT_GREEN` / `ACCENT_HEADING` / `ACCENT_YELLOW` / `ACCENT_RED` | `(110, 168, 254)` / `(110, 215, 130)` / `(167, 139, 250)` / `(240, 180, 90)` / `(240, 108, 118)` | `Up` rail, `project` badge & path/cwd (`BLUE`), valid command & `local` badge (`GREEN`), `Down` prediction rail & `$VAR` (`HEADING`), strings / dirty git / `repo` badge (`YELLOW`), invalid command / non-zero exit (`RED`) |
+| Semantic accents | `ACCENT_BLUE` / `ACCENT_GREEN` / `ACCENT_HEADING` / `ACCENT_YELLOW` / `ACCENT_RED` | `(110, 168, 254)` / `(110, 215, 130)` / `(167, 139, 250)` / `(240, 180, 90)` / `(240, 108, 118)` | `Up` rail, `project` badge & path/cwd (`BLUE`), valid command & `local` badge (`GREEN`), `Down` prediction rail, `playbook` badge & `$VAR` (`HEADING`), strings / dirty git / `repo` badge (`YELLOW`), invalid command / non-zero exit (`RED`) |
 
 - **Zero Box-Drawing Cages & Shared Text Rail:** Drawers and modals use **no** `Borders::ALL` frames and **no** right-side borders (keeping terminal copy clean). Every drawer row starts with a 2-column left accent rail (`┃ ` for focused row, `▎ ` for unfocused rows), pads 2 columns on the right, and right-aligns scope/age/confidence metadata measured strictly via `unicode-width`.
 - **Responsive Breakpoints (`tui::layout`):**
@@ -426,7 +426,7 @@ Following the exact design language of `../agent/src/theme.rs` and `../source/AR
 3. **Optional TOML config file** (`--config` > `SHELL_CONFIG` > `$XDG_CONFIG_HOME/shell/config.toml` > `~/.config/shell/config.toml`)
 4. **Built-in safe defaults**
 
-### 8.2 Target `config.toml` Schema (`deny_unknown_fields`)
+### 8.2 `config.toml` Schema (`deny_unknown_fields`)
 
 ```toml
 [history]
@@ -482,7 +482,7 @@ show_prediction_hints = true                    # Right-aligned trigger/confiden
 | **Invalid `config.toml` on startup** | Print actionable file/line parse error to stderr and fall back cleanly to built-in defaults (or fail fast when `--config` was passed explicitly) so the user is never locked out of a shell. |
 | **Error in `~/.config/shell/rc`** | Report line number and syntax/runtime diagnostic to stderr, continue remaining valid lines or stop RC execution cleanly, and still launch the interactive prompt (`FR-23`). |
 | **Malformed, oversized, or hostile `.shell/commands.toml`** | Skip the offending file/entry cleanly (never executing anything and never stalling prompt render), recording a non-fatal warning inspectable via `history` diagnostics (`FR-14`, `NFR-5`). |
-| **SQLite database locked / read-only / corrupt** | Retry up to `busy_timeout = 500 ms`; if still unavailable or unwritable, emit a one-time non-fatal warning and degrade cleanly to in-memory session history without crashing or blocking command execution. |
+| **SQLite database locked / read-only / corrupt** | Retry up to `busy_timeout = 2000 ms` using `BEGIN IMMEDIATE` write transactions; if still unavailable or unwritable on startup, emit a one-time non-fatal warning and degrade cleanly to in-memory session history without crashing or blocking command execution. |
 | **Slow filesystem or huge Git repo** | `PromptWorker` exceeds `git_timeout_ms` (`50 ms`) → omit/defer Git indicator for that prompt cycle without stalling keystrokes (`NFR-2`). |
 | **Terminal panic or `SIGTERM`/`SIGHUP`** | Installed panic hook + RAII terminal guard unconditionally disable raw mode, disable bracketed paste, leave alternate screen if active, restore cursor visibility, and restore foreground `termios` (`§3.7`). |
 | **Non-UTF-8 paths, env vars, or child output** | Child process output flows raw to the host TTY untouched; filenames and captured substitution output decode safely with lossy UTF-8 where displayed in TUI drawers without panicking. |
