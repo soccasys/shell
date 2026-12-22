@@ -172,6 +172,24 @@ CREATE TABLE IF NOT EXISTS transitions (
 CREATE INDEX IF NOT EXISTS idx_transitions_lookup
     ON transitions (scope_kind, scope_key, ctx_order, ctx_mode, prev_exit_ok, ctx_key, decayed_count DESC);
 
+CREATE TABLE IF NOT EXISTS unique_commands (
+    scope_kind    INTEGER NOT NULL,
+    scope_key     TEXT    NOT NULL,
+    cmd_raw       TEXT    NOT NULL,
+    last_ts_ms    INTEGER NOT NULL,
+    last_exit     INTEGER NOT NULL,
+    last_cwd      TEXT    NOT NULL,
+    run_count     INTEGER NOT NULL,
+    ok_run_count  INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, scope_key, cmd_raw)
+);
+
+CREATE INDEX IF NOT EXISTS idx_unique_scope_ts
+    ON unique_commands (scope_kind, scope_key, last_ts_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_unique_scope_freq
+    ON unique_commands (scope_kind, scope_key, ok_run_count DESC, last_ts_ms DESC);
+
 CREATE TABLE IF NOT EXISTS imports (
     source_key    TEXT PRIMARY KEY,
     last_hash     TEXT NOT NULL,
@@ -204,10 +222,12 @@ impl HistoryStore {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
 
-        Ok(Self {
+        let store = Self {
             conn,
             db_path: db_path.to_path_buf(),
-        })
+        };
+        store.ensure_unique_commands_populated()?;
+        Ok(store)
     }
 
     /// Open an in-memory SQLite database (for `--ephemeral` sessions or fallback).
@@ -218,6 +238,44 @@ impl HistoryStore {
             conn,
             db_path: PathBuf::from(":memory:"),
         })
+    }
+
+    /// Rebuild `unique_commands` from `commands` if `commands` is non-empty and `unique_commands` is empty.
+    pub fn ensure_unique_commands_populated(&self) -> Result<(), HistoryError> {
+        let cmd_cnt: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+        if cmd_cnt == 0 {
+            return Ok(());
+        }
+        let uniq_cnt: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM unique_commands", [], |r| r.get(0))?;
+        if uniq_cnt > 0 {
+            return Ok(());
+        }
+        self.rebuild_unique_commands()
+    }
+
+    /// Deterministically rebuild the pre-deduplicated `unique_commands` index from raw `commands`.
+    pub fn rebuild_unique_commands(&self) -> Result<(), HistoryError> {
+        self.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM unique_commands;
+             INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+             SELECT 0, cwd, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+             FROM commands WHERE cwd != '' GROUP BY cwd, cmd_raw;
+
+             INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+             SELECT 1, repo_root, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+             FROM commands WHERE repo_root IS NOT NULL AND repo_root != '' GROUP BY repo_root, cmd_raw;
+
+             INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+             SELECT 2, '', cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+             FROM commands GROUP BY cmd_raw;
+             COMMIT;",
+        )?;
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -262,6 +320,18 @@ impl HistoryStore {
                 duration_ms
             ],
         )?;
+
+        // Update pre-deduplicated `unique_commands` across local, optional repo, and global scopes in O(1).
+        let ok_inc = if exit_code != 127 { 1i64 } else { 0i64 };
+        if !cwd.is_empty() {
+            upsert_unique_command(&tx, 0, cwd, &clean, ts_ms, exit_code, cwd, ok_inc)?;
+        }
+        if let Some(root) = repo_root
+            && !root.is_empty()
+        {
+            upsert_unique_command(&tx, 1, root, &clean, ts_ms, exit_code, cwd, ok_inc)?;
+        }
+        upsert_unique_command(&tx, 2, "", &clean, ts_ms, exit_code, cwd, ok_inc)?;
 
         // Suppress exit-127 typos from becoming `next_cmd` prediction targets (`FR-12`).
         let record_as_prediction_target =
@@ -412,86 +482,34 @@ impl HistoryStore {
         out: &mut Vec<HistoryCandidate>,
     ) -> Result<(), HistoryError> {
         let fetch_limit = (limit.saturating_add(seen.len())).min(500) as i64;
+        let sk = tier as i64;
+        let scope_key = scope_val.unwrap_or("");
         let upper = prefix_upper_bound(prefix);
 
-        let rows: Vec<(String, i64, i32, String)> = match (tier, scope_val, &upper) {
-            (ScopeKind::Local, Some(cwd), Some(hi)) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     WHERE cwd = ?1 AND cmd_raw >= ?2 AND cmd_raw < ?3
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?4",
-                )?;
-                stmt.query_map(params![cwd, prefix, hi, fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (ScopeKind::Local, Some(cwd), None) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     WHERE cwd = ?1
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?2",
-                )?;
-                stmt.query_map(params![cwd, fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (ScopeKind::Repo, Some(root), Some(hi)) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     WHERE repo_root = ?1 AND cmd_raw >= ?2 AND cmd_raw < ?3
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?4",
-                )?;
-                stmt.query_map(params![root, prefix, hi, fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (ScopeKind::Repo, Some(root), None) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     WHERE repo_root = ?1
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?2",
-                )?;
-                stmt.query_map(params![root, fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            (ScopeKind::Global, _, Some(hi)) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     WHERE cmd_raw >= ?1 AND cmd_raw < ?2
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?3",
-                )?;
-                stmt.query_map(params![prefix, hi, fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            _ => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT cmd_raw, MAX(ts_ms) AS max_ts, exit_code, cwd
-                     FROM commands
-                     GROUP BY cmd_raw
-                     ORDER BY max_ts DESC
-                     LIMIT ?1",
-                )?;
-                stmt.query_map(params![fetch_limit], map_hist_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
+        let rows: Vec<(String, i64, i32, String)> = if let Some(hi) = upper {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT cmd_raw, last_ts_ms, last_exit, last_cwd
+                 FROM unique_commands
+                 WHERE scope_kind = ?1 AND scope_key = ?2 AND cmd_raw >= ?3 AND cmd_raw < ?4
+                 ORDER BY last_ts_ms DESC
+                 LIMIT ?5",
+            )?;
+            stmt.query_map(params![sk, scope_key, prefix, hi, fetch_limit], map_hist_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT cmd_raw, last_ts_ms, last_exit, last_cwd
+                 FROM unique_commands
+                 WHERE scope_kind = ?1 AND scope_key = ?2
+                 ORDER BY last_ts_ms DESC
+                 LIMIT ?3",
+            )?;
+            stmt.query_map(params![sk, scope_key, fetch_limit], map_hist_row)?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
+        let target_total = out.len() + limit;
         for (cmd, ts_ms, exit_code, cwd) in rows {
-            if out.len() >= limit + seen.len() && out.len() >= limit {
-                // Guard below handles exact limit.
-            }
             if !prefix.is_empty() && !cmd.starts_with(prefix) {
                 continue;
             }
@@ -505,7 +523,7 @@ impl HistoryStore {
                     cwd,
                     description,
                 });
-                if out.len() >= limit {
+                if out.len() >= target_total {
                     break;
                 }
             }
@@ -599,79 +617,33 @@ impl HistoryStore {
                 break;
             }
             let fetch = (limit * 2) as i64;
-            let rows: Vec<(String, i64, i64)> = match (tier, key, &upper) {
-                (ScopeKind::Local, Some(c), Some(hi)) => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE cwd = ?1 AND exit_code != ?2 AND cmd_raw >= ?3 AND cmd_raw < ?4
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?5",
-                    )?;
-                    stmt.query_map(params![c, exit_filter, prefix, hi, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                (ScopeKind::Local, Some(c), None) => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE cwd = ?1 AND exit_code != ?2
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?3",
-                    )?;
-                    stmt.query_map(params![c, exit_filter, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                (ScopeKind::Repo, Some(r), Some(hi)) => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE repo_root = ?1 AND exit_code != ?2 AND cmd_raw >= ?3 AND cmd_raw < ?4
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?5",
-                    )?;
-                    stmt.query_map(params![r, exit_filter, prefix, hi, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                (ScopeKind::Repo, Some(r), None) => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE repo_root = ?1 AND exit_code != ?2
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?3",
-                    )?;
-                    stmt.query_map(params![r, exit_filter, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                (ScopeKind::Global, _, Some(hi)) => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE exit_code != ?1 AND cmd_raw >= ?2 AND cmd_raw < ?3
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?4",
-                    )?;
-                    stmt.query_map(params![exit_filter, prefix, hi, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                _ => {
-                    let mut stmt = self.conn.prepare_cached(
-                        "SELECT cmd_raw, COUNT(*) AS cnt, MAX(ts_ms) AS max_ts
-                         FROM commands
-                         WHERE exit_code != ?1
-                         GROUP BY cmd_raw
-                         ORDER BY cnt DESC, max_ts DESC
-                         LIMIT ?2",
-                    )?;
-                    stmt.query_map(params![exit_filter, fetch], map_freq_row)?
-                        .collect::<Result<Vec<_>, _>>()?
-                }
+            let sk = tier as i64;
+            let scope_key = key.unwrap_or("");
+            let min_ok = if suppress_exit_127 { 1i64 } else { 0i64 };
+
+            let rows: Vec<(String, i64, i64)> = if let Some(hi) = &upper {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT cmd_raw, CASE WHEN ?5 > 0 THEN ok_run_count ELSE run_count END AS cnt, last_ts_ms
+                     FROM unique_commands
+                     WHERE scope_kind = ?1 AND scope_key = ?2
+                       AND cmd_raw >= ?3 AND cmd_raw < ?4
+                       AND ok_run_count >= ?5
+                     ORDER BY cnt DESC, last_ts_ms DESC
+                     LIMIT ?6",
+                )?;
+                stmt.query_map(params![sk, scope_key, prefix, hi, min_ok, fetch], map_freq_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT cmd_raw, CASE WHEN ?3 > 0 THEN ok_run_count ELSE run_count END AS cnt, last_ts_ms
+                     FROM unique_commands
+                     WHERE scope_kind = ?1 AND scope_key = ?2
+                       AND ok_run_count >= ?3
+                     ORDER BY ok_run_count DESC, last_ts_ms DESC
+                     LIMIT ?4",
+                )?;
+                stmt.query_map(params![sk, scope_key, min_ok, fetch], map_freq_row)?
+                    .collect::<Result<Vec<_>, _>>()?
             };
 
             for (cmd, count, last_ts_ms) in rows {
@@ -688,6 +660,7 @@ impl HistoryStore {
                 }
             }
         }
+        let _ = exit_filter;
         Ok(out)
     }
 
@@ -861,6 +834,7 @@ impl HistoryStore {
                      VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
                     params![source_key, ts_ms, clean, norm],
                 )?;
+                upsert_unique_command(&tx, 2, "", &clean, *ts_ms, 0, "", 1)?;
                 inserted += 1;
 
                 let max_order = recent.len().min(2);
@@ -919,6 +893,32 @@ impl HistoryStore {
             .conn
             .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_unique_command(
+    tx: &rusqlite::Transaction<'_>,
+    scope_kind: i64,
+    scope_key: &str,
+    cmd_raw: &str,
+    ts_ms: i64,
+    exit_code: i32,
+    cwd: &str,
+    ok_inc: i64,
+) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+         ON CONFLICT(scope_kind, scope_key, cmd_raw)
+         DO UPDATE SET
+            last_ts_ms   = MAX(unique_commands.last_ts_ms, excluded.last_ts_ms),
+            last_exit    = CASE WHEN excluded.last_ts_ms >= unique_commands.last_ts_ms THEN excluded.last_exit ELSE unique_commands.last_exit END,
+            last_cwd     = CASE WHEN excluded.last_ts_ms >= unique_commands.last_ts_ms THEN excluded.last_cwd ELSE unique_commands.last_cwd END,
+            run_count    = unique_commands.run_count + 1,
+            ok_run_count = unique_commands.ok_run_count + excluded.ok_run_count",
+        params![scope_kind, scope_key, cmd_raw, ts_ms, exit_code, cwd, ok_inc],
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

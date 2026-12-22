@@ -27,6 +27,12 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+Run the opt-in `100,000`-row release performance & RSS verification benchmark (`NFR-2`, `NFR-6`):
+
+```bash
+cargo test --release --test perf_benchmark -- --ignored --nocapture
+```
+
 ### Suite Inventory
 
 | Suite / Module | Scope & Verified Behaviors | Flagship / Property Tests |
@@ -42,6 +48,7 @@ cargo clippy --all-targets -- -D warnings
 | `tests/tui_headless.rs` | Headless `ratatui::backend::TestBackend` rendering of prompt chrome (cwd, dirty git, bg jobs, duration, exit badge), dimmed ghost autosuggestions (`Alt+Right`/`Right`), `Up`/`Down`/`Tab` inline drawers with left `┃`/`▎` rails, `Ctrl+R` fuzzy modal, `F1` help modal, narrow (`55`) & tiny (`30×8`) resize guards, and zero ANSI-16 color leaks | `renders_prompt_chrome_ghost_suggestion_and_up_down_drawers`, `renders_completion_drawer_fuzzy_modal_help_modal_and_narrow_tiny_guards` |
 | `tests/invariants_proptest.rs` | `proptest` fuzzing proving non-panicking lexer/parser/expander/normalizer/sanitizer/highlighter on arbitrary UTF-8, unconditional rejection of ESC/CR/NUL/BiDi payloads, and exact prefix restoration under `Up`/`Down`/`Esc` | `arbitrary_input_never_panics_language_or_highlight`, `sanitizer_always_rejects_control_ansi_and_bidi`, `up_down_esc_always_restores_exact_prefix` |
 | `tests/pty_e2e.rs` | Real POSIX `openpty` interactive session launching compiled `shell`, responding to VT100 CPR queries, executing a command through the live `Viewport::Inline` loop, and exiting cleanly on `Ctrl+D` | `interactive_pty_executes_command_and_exits_cleanly_on_ctrl_d` |
+| `tests/perf_benchmark.rs` (`#[ignore]`) | Seeds a realistic `100,000`-row SQLite WAL database (`+ >10,000` transitions + `.shell/commands.toml`) and enforces `NFR-2` / `NFR-6` budgets for `Up` prefix/global fallback, `Down` Markov scoring, keystroke highlight + ghost, `Ctrl+R` fuzzy search, cached playbook load, cold startup, and `VmRSS` | `benchmark_100k_history_latency_startup_and_rss` |
 
 ---
 
@@ -83,6 +90,5 @@ Run this checklist on a real terminal emulator (e.g., Ghostty, Alacritty, Kitty,
 High-value verification to add as `shell` matures:
 
 1. **Interactive PTY Job-Control Stress Suite:** Automate `Ctrl+Z` → `jobs` → `bg` → `fg` → `Ctrl+C` sequences inside `openpty` to continuously prove Core Invariant #6 across Linux and macOS.
-2. **Latency Benchmarks (`criterion`):** Benchmark `Up` prefix search, `Down` multi-signal Markov scoring, and live syntax highlighting against a seeded `100,000`-row SQLite WAL database to continuously enforce `NFR-2` (`< 16 ms` keystroke, `< 25 ms` p99 query+render).
-3. **Visual Snapshot Regression Tests (`insta` + `TestBackend`):** Lock rendered inline drawer and modal layouts across `120×30`, `80×24`, `55×20`, and `40×10` geometries.
-4. **Cross-Platform CI Matrix:** Run the full automated suite across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (macOS) in GitHub Actions.
+2. **Visual Snapshot Regression Tests (`insta` + `TestBackend`):** Lock rendered inline drawer and modal layouts across `120×30`, `80×24`, `55×20`, and `40×10` geometries.
+3. **Cross-Platform CI Matrix:** Run the full automated suite across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (macOS) in GitHub Actions.

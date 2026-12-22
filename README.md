@@ -133,7 +133,8 @@ history export --project --out .shell/commands.toml
     ├── exec_integration.rs        # Real-binary pipelines, redirs, control flow & history CLI tests
     ├── tui_headless.rs            # Headless ratatui TestBackend inline drawer & modal tests
     ├── invariants_proptest.rs     # Proptest fuzzing of Core Invariants #1, #9, #10
-    └── pty_e2e.rs                 # Real POSIX openpty interactive execution & Ctrl+D exit test
+    ├── pty_e2e.rs                 # Real POSIX openpty interactive execution & Ctrl+D exit test
+    └── perf_benchmark.rs          # Opt-in 100k-row SQLite WAL latency, startup & VmRSS benchmark
 ```
 
 ## License
