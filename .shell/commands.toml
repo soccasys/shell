@@ -1,0 +1,31 @@
+# Dogfooding `.shell/commands.toml` for the `shell` repository itself.
+# Strictly declarative & read-only — surfaced in Up, Down, and Ctrl+R.
+
+[[commands]]
+cmd = "cargo test"
+desc = "Run unit, property, headless TUI, and PTY test suites"
+tags = ["test", "rust"]
+
+[[commands]]
+cmd = "cargo clippy --all-targets -- -D warnings"
+desc = "Lint all targets with strict warnings"
+tags = ["lint", "rust"]
+
+[[commands]]
+cmd = "cargo run -- --ephemeral"
+desc = "Launch an ephemeral interactive shell session"
+tags = ["run"]
+
+[[commands]]
+cmd = "cargo build --release"
+desc = "Build optimized release binary"
+tags = ["build"]
+
+[[workflows]]
+name = "pre-commit"
+steps = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]
+on_fail = ["git diff"]

@@ -1,0 +1,699 @@
+//! Built-in POSIX and `shell`-specific commands (`FR-4`, `FR-13`, `FR-15`).
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use nix::sys::signal::{Signal, killpg};
+
+use crate::config::expand_tilde_str;
+use crate::exec::jobs::JobStatus;
+use crate::exec::runner::{ControlFlow, ShellState};
+use crate::history::{
+    HistoryStore, ScopeFilter, canonical_dir_string, find_git_root, import_bash_history,
+    import_zsh_history,
+};
+use crate::lang::ShellEnvView;
+use crate::project::{ActivePlaybook, render_project_playbook};
+
+/// Names of all recognized built-in commands (reused by `type`, syntax highlighter, and Tab completion).
+pub const BUILTIN_NAMES: &[&str] = &[
+    "cd", "pwd", "export", "unset", "set", "alias", "unalias", "source", ".", "echo", "printf",
+    "type", "true", "false", "test", "[", "exit", "jobs", "fg", "bg", "history", "break",
+    "continue",
+];
+
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.contains(&name)
+}
+
+/// Outcome of executing a built-in command.
+pub struct BuiltinOutcome {
+    pub status: i32,
+    pub flow: ControlFlow,
+}
+
+impl BuiltinOutcome {
+    fn ok() -> Self {
+        Self {
+            status: 0,
+            flow: ControlFlow::None,
+        }
+    }
+    fn code(status: i32) -> Self {
+        Self {
+            status,
+            flow: ControlFlow::None,
+        }
+    }
+}
+
+/// Dispatch and execute a built-in command in the current [`ShellState`].
+pub fn run_builtin(
+    name: &str,
+    args: &[String],
+    state: &mut ShellState,
+    history: Option<&mut HistoryStore>,
+) -> BuiltinOutcome {
+    match name {
+        "true" => BuiltinOutcome::ok(),
+        "false" => BuiltinOutcome::code(1),
+        "cd" => builtin_cd(args, state),
+        "pwd" => builtin_pwd(args, state),
+        "export" => builtin_export(args, state),
+        "unset" => builtin_unset(args, state),
+        "set" => builtin_set(args, state),
+        "alias" => builtin_alias(args, state),
+        "unalias" => builtin_unalias(args, state),
+        "echo" => builtin_echo(args),
+        "printf" => builtin_printf(args),
+        "type" => builtin_type(args, state),
+        "test" => builtin_test(args, false),
+        "[" => builtin_test(args, true),
+        "exit" => {
+            let code = args
+                .first()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(state.last_status);
+            BuiltinOutcome {
+                status: code,
+                flow: ControlFlow::Exit(code),
+            }
+        }
+        "break" => BuiltinOutcome {
+            status: 0,
+            flow: ControlFlow::Break,
+        },
+        "continue" => BuiltinOutcome {
+            status: 0,
+            flow: ControlFlow::Continue,
+        },
+        "source" | "." => builtin_source(args, state, history),
+        "jobs" => builtin_jobs(state),
+        "fg" => builtin_fg(args, state),
+        "bg" => builtin_bg(args, state),
+        "history" => builtin_history(args, state, history),
+        _ => BuiltinOutcome::code(127),
+    }
+}
+
+fn builtin_cd(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    let target = match args.first().map(String::as_str) {
+        None | Some("~") => match state.home_dir() {
+            Some(h) => h,
+            None => {
+                eprintln!("cd: HOME not set");
+                return BuiltinOutcome::code(1);
+            }
+        },
+        Some("-") => match state.get_var("OLDPWD") {
+            Some(old) if !old.is_empty() => {
+                println!("{old}");
+                PathBuf::from(old)
+            }
+            _ => {
+                eprintln!("cd: OLDPWD not set");
+                return BuiltinOutcome::code(1);
+            }
+        },
+        Some(raw) => {
+            let home = state.home_dir();
+            let expanded = expand_tilde_str(raw, home.as_deref());
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                state.cwd.join(expanded)
+            }
+        }
+    };
+
+    match std::env::set_current_dir(&target) {
+        Ok(()) => {
+            let old = state.cwd.display().to_string();
+            let new_cwd = std::env::current_dir().unwrap_or(target);
+            state.set_exported_var("OLDPWD", old);
+            state.set_exported_var("PWD", new_cwd.display().to_string());
+            state.cwd = new_cwd;
+            BuiltinOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("cd: {}: {e}", target.display());
+            BuiltinOutcome::code(1)
+        }
+    }
+}
+
+fn builtin_pwd(args: &[String], state: &ShellState) -> BuiltinOutcome {
+    let physical = args.iter().any(|a| a == "-P");
+    let dir = if physical {
+        fs::canonicalize(&state.cwd).unwrap_or_else(|_| state.cwd.clone())
+    } else {
+        state.cwd.clone()
+    };
+    println!("{}", dir.display());
+    BuiltinOutcome::ok()
+}
+
+fn builtin_export(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    if args.is_empty() {
+        let mut pairs: Vec<(&String, &String)> = state
+            .vars
+            .iter()
+            .filter(|(k, _)| state.exported.contains(*k))
+            .collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        for (k, v) in pairs {
+            println!("export {k}={v}");
+        }
+        return BuiltinOutcome::ok();
+    }
+    for arg in args {
+        if let Some((k, v)) = arg.split_once('=') {
+            state.set_exported_var(k, v.to_string());
+        } else {
+            state.export_existing(arg);
+        }
+    }
+    BuiltinOutcome::ok()
+}
+
+fn builtin_unset(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    for arg in args {
+        state.unset_var(arg);
+    }
+    BuiltinOutcome::ok()
+}
+
+fn builtin_set(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-e" => state.errexit = true,
+            "+e" => state.errexit = false,
+            "--" => {
+                state.positional_args = args[i + 1..].to_vec();
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    BuiltinOutcome::ok()
+}
+
+fn builtin_alias(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    if args.is_empty() {
+        let mut items: Vec<(&String, &String)> = state.aliases.iter().collect();
+        items.sort_by_key(|(k, _)| *k);
+        for (k, v) in items {
+            println!("alias {k}='{v}'");
+        }
+        return BuiltinOutcome::ok();
+    }
+    let mut status = 0;
+    for arg in args {
+        if let Some((k, v)) = arg.split_once('=') {
+            state.aliases.insert(k.to_string(), v.to_string());
+        } else if let Some(v) = state.aliases.get(arg) {
+            println!("alias {arg}='{v}'");
+        } else {
+            eprintln!("alias: {arg}: not found");
+            status = 1;
+        }
+    }
+    BuiltinOutcome::code(status)
+}
+
+fn builtin_unalias(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    if args.iter().any(|a| a == "-a") {
+        state.aliases.clear();
+        return BuiltinOutcome::ok();
+    }
+    let mut status = 0;
+    for arg in args {
+        if state.aliases.remove(arg).is_none() {
+            eprintln!("unalias: {arg}: not found");
+            status = 1;
+        }
+    }
+    BuiltinOutcome::code(status)
+}
+
+fn builtin_echo(args: &[String]) -> BuiltinOutcome {
+    let mut no_newline = false;
+    let mut interpret_escapes = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a.starts_with('-') && a.len() > 1 && a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+            for c in a[1..].chars() {
+                match c {
+                    'n' => no_newline = true,
+                    'e' => interpret_escapes = true,
+                    'E' => interpret_escapes = false,
+                    _ => {}
+                }
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = String::new();
+    for (i, arg) in args[idx..].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if interpret_escapes {
+            out.push_str(&unescape_c_string(arg));
+        } else {
+            out.push_str(arg);
+        }
+    }
+    if !no_newline {
+        out.push('\n');
+    }
+    let _ = io::stdout().write_all(out.as_bytes());
+    let _ = io::stdout().flush();
+    BuiltinOutcome::ok()
+}
+
+fn builtin_printf(args: &[String]) -> BuiltinOutcome {
+    let Some(fmt) = args.first() else {
+        return BuiltinOutcome::ok();
+    };
+    let rest = &args[1..];
+    let mut arg_idx = 0usize;
+    let mut out = String::new();
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                i += 1;
+                match chars[i] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                i += 1;
+            }
+            '%' if i + 1 < chars.len() => {
+                i += 1;
+                match chars[i] {
+                    '%' => out.push('%'),
+                    's' => {
+                        if let Some(a) = rest.get(arg_idx) {
+                            out.push_str(a);
+                        }
+                        arg_idx += 1;
+                    }
+                    'd' | 'i' => {
+                        let v: i64 = rest
+                            .get(arg_idx)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        out.push_str(&v.to_string());
+                        arg_idx += 1;
+                    }
+                    'x' => {
+                        let v: i64 = rest
+                            .get(arg_idx)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        out.push_str(&format!("{v:x}"));
+                        arg_idx += 1;
+                    }
+                    'f' => {
+                        let v: f64 = rest
+                            .get(arg_idx)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0.0);
+                        out.push_str(&format!("{v:.6}"));
+                        arg_idx += 1;
+                    }
+                    other => {
+                        out.push('%');
+                        out.push(other);
+                    }
+                }
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+
+    let _ = io::stdout().write_all(out.as_bytes());
+    let _ = io::stdout().flush();
+    BuiltinOutcome::ok()
+}
+
+fn unescape_c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn builtin_type(args: &[String], state: &ShellState) -> BuiltinOutcome {
+    let mut status = 0;
+    for name in args {
+        if let Some(val) = state.aliases.get(name) {
+            println!("{name} is aliased to `{val}`");
+        } else if is_builtin(name) {
+            println!("{name} is a shell builtin");
+        } else if let Some(path) = state.resolve_executable(name) {
+            println!("{name} is {}", path.display());
+        } else {
+            eprintln!("type: {name}: not found");
+            status = 1;
+        }
+    }
+    BuiltinOutcome::code(status)
+}
+
+fn builtin_test(args: &[String], bracket: bool) -> BuiltinOutcome {
+    let slice = if bracket {
+        if args.last().map(String::as_str) != Some("]") {
+            eprintln!("[: missing `]`");
+            return BuiltinOutcome::code(2);
+        }
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
+    let ok = eval_test_expr(slice);
+    BuiltinOutcome::code(if ok { 0 } else { 1 })
+}
+
+fn eval_test_expr(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "-o") {
+        return eval_test_expr(&args[..pos]) || eval_test_expr(&args[pos + 1..]);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "-a") {
+        return eval_test_expr(&args[..pos]) && eval_test_expr(&args[pos + 1..]);
+    }
+    if args[0] == "!" {
+        return !eval_test_expr(&args[1..]);
+    }
+    match args.len() {
+        1 => !args[0].is_empty(),
+        2 => eval_test_unary(&args[0], &args[1]),
+        3 => eval_test_binary(&args[0], &args[1], &args[2]),
+        _ => false,
+    }
+}
+
+fn eval_test_unary(op: &str, arg: &str) -> bool {
+    let p = Path::new(arg);
+    match op {
+        "-z" => arg.is_empty(),
+        "-n" => !arg.is_empty(),
+        "-e" => p.exists(),
+        "-f" => p.is_file(),
+        "-d" => p.is_dir(),
+        "-L" | "-h" => fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "-s" => fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false),
+        "-r" => fs::File::open(p).is_ok() || p.is_dir(),
+        "-w" => fs::metadata(p)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false),
+        "-x" => {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(p)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> bool {
+    match op {
+        "=" | "==" => lhs == rhs,
+        "!=" => lhs != rhs,
+        "-eq" => parse_int(lhs) == parse_int(rhs),
+        "-ne" => parse_int(lhs) != parse_int(rhs),
+        "-lt" => parse_int(lhs) < parse_int(rhs),
+        "-le" => parse_int(lhs) <= parse_int(rhs),
+        "-gt" => parse_int(lhs) > parse_int(rhs),
+        "-ge" => parse_int(lhs) >= parse_int(rhs),
+        _ => false,
+    }
+}
+
+fn parse_int(s: &str) -> i64 {
+    s.trim().parse::<i64>().unwrap_or(0)
+}
+
+fn builtin_source(
+    args: &[String],
+    state: &mut ShellState,
+    history: Option<&mut HistoryStore>,
+) -> BuiltinOutcome {
+    let Some(path_arg) = args.first() else {
+        eprintln!("source: filename argument required");
+        return BuiltinOutcome::code(2);
+    };
+    let home = state.home_dir();
+    let path = expand_tilde_str(path_arg, home.as_deref());
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("source: {}: {e}", path.display());
+            return BuiltinOutcome::code(1);
+        }
+    };
+    let status = state.eval_source(&content, history);
+    BuiltinOutcome::code(status)
+}
+
+fn builtin_jobs(state: &mut ShellState) -> BuiltinOutcome {
+    for job in state.jobs.list() {
+        let label = match job.status {
+            JobStatus::Running => "Running",
+            JobStatus::Stopped => "Stopped",
+            JobStatus::Done(_) => "Done",
+        };
+        println!("[{}] {label:<8} {}", job.id, job.command);
+    }
+    BuiltinOutcome::ok()
+}
+
+fn builtin_fg(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    let spec = args.first().map(String::as_str);
+    let Some(job) = state.jobs.find_mut(spec) else {
+        eprintln!("fg: no such job");
+        return BuiltinOutcome::code(1);
+    };
+    let job_id = job.id;
+    let pgid = job.pgid;
+    let pids = job.pids.clone();
+    let cmd = job.command.clone();
+    job.status = JobStatus::Running;
+    println!("{cmd}");
+
+    let _ = killpg(pgid, Signal::SIGCONT);
+    let status = state.wait_for_foreground(pgid, pids, cmd, Some(job_id));
+    BuiltinOutcome::code(status)
+}
+
+fn builtin_bg(args: &[String], state: &mut ShellState) -> BuiltinOutcome {
+    let spec = args.first().map(String::as_str);
+    let Some(job) = state.jobs.find_mut(spec) else {
+        eprintln!("bg: no such job");
+        return BuiltinOutcome::code(1);
+    };
+    let pgid = job.pgid;
+    job.status = JobStatus::Running;
+    println!("[{}] {} &", job.id, job.command);
+    let _ = killpg(pgid, Signal::SIGCONT);
+    BuiltinOutcome::ok()
+}
+
+fn builtin_history(
+    args: &[String],
+    state: &ShellState,
+    history: Option<&mut HistoryStore>,
+) -> BuiltinOutcome {
+    let Some(store) = history else {
+        eprintln!("history: store unavailable");
+        return BuiltinOutcome::code(1);
+    };
+
+    match args.first().map(String::as_str) {
+        Some("import") => builtin_history_import(&args[1..], state, store),
+        Some("export") => builtin_history_export(&args[1..], state, store),
+        Some("search") => {
+            let query = args[1..].join(" ");
+            let cwd = canonical_dir_string(&state.cwd);
+            let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
+            match store.query_fuzzy(
+                &cwd,
+                repo.as_deref(),
+                &query,
+                ScopeFilter::Auto,
+                &ActivePlaybook::default(),
+                50,
+            ) {
+                Ok(items) => {
+                    for item in items {
+                        println!("[{}] {}", item.scope.badge(), item.cmd);
+                    }
+                    BuiltinOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("history search: {e}");
+                    BuiltinOutcome::code(1)
+                }
+            }
+        }
+        other => {
+            let limit = other
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            match store.recent_commands(limit) {
+                Ok(rows) => {
+                    for (id, _ts, cmd, code) in rows {
+                        if code == 0 {
+                            println!("{id:>6}  {cmd}");
+                        } else {
+                            println!("{id:>6}  [{code}] {cmd}");
+                        }
+                    }
+                    BuiltinOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("history: {e}");
+                    BuiltinOutcome::code(1)
+                }
+            }
+        }
+    }
+}
+
+fn builtin_history_import(
+    args: &[String],
+    state: &ShellState,
+    store: &mut HistoryStore,
+) -> BuiltinOutcome {
+    let home = state.home_dir();
+    match args.first().map(String::as_str) {
+        Some("--bash") => {
+            let path = args
+                .get(1)
+                .map(|p| expand_tilde_str(p, home.as_deref()))
+                .or_else(|| home.as_ref().map(|h| h.join(".bash_history")))
+                .unwrap_or_else(|| PathBuf::from(".bash_history"));
+            match import_bash_history(store, &path, &state.history_cfg, &state.predict_cfg) {
+                Ok(n) => {
+                    println!("imported {n} bash history entries from {}", path.display());
+                    BuiltinOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("history import: {e}");
+                    BuiltinOutcome::code(1)
+                }
+            }
+        }
+        Some("--zsh") => {
+            let path = args
+                .get(1)
+                .map(|p| expand_tilde_str(p, home.as_deref()))
+                .or_else(|| home.as_ref().map(|h| h.join(".zsh_history")))
+                .unwrap_or_else(|| PathBuf::from(".zsh_history"));
+            match import_zsh_history(store, &path, &state.history_cfg, &state.predict_cfg) {
+                Ok(n) => {
+                    println!("imported {n} zsh history entries from {}", path.display());
+                    BuiltinOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("history import: {e}");
+                    BuiltinOutcome::code(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: history import --bash [path] | --zsh [path]");
+            BuiltinOutcome::code(2)
+        }
+    }
+}
+
+fn builtin_history_export(
+    args: &[String],
+    state: &ShellState,
+    store: &HistoryStore,
+) -> BuiltinOutcome {
+    if !args.iter().any(|a| a == "--project") {
+        eprintln!("usage: history export --project [--out <path>]");
+        return BuiltinOutcome::code(2);
+    }
+
+    let out_path = args
+        .windows(2)
+        .find(|w| w[0] == "--out")
+        .map(|w| PathBuf::from(&w[1]));
+
+    let cwd = canonical_dir_string(&state.cwd);
+    let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
+
+    match store.export_project_stats(&cwd, repo.as_deref()) {
+        Ok((cmds, trs)) => {
+            let toml_text = render_project_playbook(&cmds, &trs);
+            if let Some(p) = out_path {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = fs::create_dir_all(parent)
+                {
+                    eprintln!("history export: {e}");
+                    return BuiltinOutcome::code(1);
+                }
+                if let Err(e) = fs::write(&p, &toml_text) {
+                    eprintln!("history export: {}: {e}", p.display());
+                    return BuiltinOutcome::code(1);
+                }
+                println!("wrote project playbook to {}", p.display());
+            } else {
+                print!("{toml_text}");
+            }
+            BuiltinOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("history export: {e}");
+            BuiltinOutcome::code(1)
+        }
+    }
+}

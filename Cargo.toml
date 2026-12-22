@@ -1,0 +1,31 @@
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+description = "Innovative UNIX shell in Rust with inline ratatui UX, per-directory history, next-command prediction, and repository-bundled project playbooks"
+keywords = ["shell", "unix", "tui", "ratatui", "history"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+libc = "0.2"
+nix = { version = "0.29", features = ["fs", "process", "signal", "term", "user"] }
+ratatui = "0.29"
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+unicode-width = "0.2"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
