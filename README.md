@@ -93,6 +93,8 @@ history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubect
 .
 ├── .shell/
 │   └── commands.toml              # Dogfooded project playbook for this repo
+├── skills/
+│   └── shell-playbook/            # Reusable LLM skill for authoring/auditing shell playbooks
 ├── Cargo.toml
 ├── LICENSE
 ├── src/
