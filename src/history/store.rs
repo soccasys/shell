@@ -244,20 +244,14 @@ impl HistoryStore {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
 
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
 
-        conn.busy_timeout(Duration::from_millis(2_000))?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
 
         // Read-only fast path for already-initialized WAL databases so concurrent shell launches
         // avoid unnecessary exclusive/write locks on startup.
-        let cur_journal: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap_or_default();
-        let cur_auto_vac: i64 = conn
-            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
-            .unwrap_or(0);
         let has_meta: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
@@ -267,15 +261,32 @@ impl HistoryStore {
             .unwrap_or(false);
 
         if !has_meta {
-            if cur_auto_vac != 2 {
-                let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
-            }
+            // Serialize cold DB initialization across simultaneous shell startups.
+            retry_on_busy(|| {
+                let cur_auto_vac: i64 = conn
+                    .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                    .unwrap_or(0);
+                if cur_auto_vac != 2 {
+                    let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+                }
+                let cur_journal: String = conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                    .unwrap_or_default();
+                if !cur_journal.eq_ignore_ascii_case("wal") {
+                    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+                }
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(SCHEMA_SQL)?;
+                tx.commit()?;
+                Ok(())
+            })?;
+        } else {
+            let cur_journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap_or_default();
             if !cur_journal.eq_ignore_ascii_case("wal") {
-                conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+                retry_on_busy(|| conn.execute_batch("PRAGMA journal_mode = WAL;"))?;
             }
-            conn.execute_batch(SCHEMA_SQL)?;
-        } else if !cur_journal.eq_ignore_ascii_case("wal") {
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
 
         let store = Self {
@@ -366,84 +377,84 @@ impl HistoryStore {
         let norm = normalize_command(&clean);
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
 
-        // Use BEGIN IMMEDIATE so SQLite acquires the RESERVED lock up-front and honors
-        // busy_timeout instead of returning SQLITE_BUSY on mid-transaction read->write upgrades.
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                session_id,
-                ts_ms,
-                cwd,
-                repo_root,
-                clean,
-                norm,
-                exit_code,
-                duration_ms
-            ],
-        )?;
+        // Use BEGIN IMMEDIATE with bounded SQLITE_BUSY retry so bursts of concurrent writers on
+        // slow disks serialize cleanly without failing.
+        let conn = &mut self.conn;
+        retry_on_busy(|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    session_id,
+                    ts_ms,
+                    cwd,
+                    repo_root,
+                    clean,
+                    norm,
+                    exit_code,
+                    duration_ms
+                ],
+            )?;
 
-        // Update pre-deduplicated `unique_commands` across local, optional repo, and global scopes in O(1).
-        let ok_inc = if exit_code != 127 { 1i64 } else { 0i64 };
-        if !cwd.is_empty() {
-            upsert_unique_command(&tx, 0, cwd, &clean, ts_ms, exit_code, cwd, ok_inc)?;
-        }
-        if let Some(root) = repo_root
-            && !root.is_empty()
-        {
-            upsert_unique_command(&tx, 1, root, &clean, ts_ms, exit_code, cwd, ok_inc)?;
-        }
-        upsert_unique_command(&tx, 2, "", &clean, ts_ms, exit_code, cwd, ok_inc)?;
-
-        // Suppress exit-127 typos from becoming `next_cmd` prediction targets (`FR-12`).
-        let record_as_prediction_target =
-            !(history_cfg.suppress_exit_127_predictions && exit_code == 127);
-
-        if record_as_prediction_target && !recent_session.is_empty() {
-            let prev_exit_ok = if recent_session.last().is_some_and(|r| r.exit_code == 0) {
-                1i64
-            } else {
-                0i64
-            };
-
-            let mut scopes: Vec<(i64, &str)> = vec![(0, cwd), (2, "")];
-            if let Some(root) = repo_root {
-                scopes.push((1, root));
+            let ok_inc = if exit_code != 127 { 1i64 } else { 0i64 };
+            if !cwd.is_empty() {
+                upsert_unique_command(&tx, 0, cwd, &clean, ts_ms, exit_code, cwd, ok_inc)?;
             }
+            if let Some(root) = repo_root
+                && !root.is_empty()
+            {
+                upsert_unique_command(&tx, 1, root, &clean, ts_ms, exit_code, cwd, ok_inc)?;
+            }
+            upsert_unique_command(&tx, 2, "", &clean, ts_ms, exit_code, cwd, ok_inc)?;
 
-            let max_order = recent_session.len().min(3);
-            for order in 1..=max_order {
-                let tail = &recent_session[recent_session.len() - order..];
-                let exact_key = join_ctx_key(tail.iter().map(|r| r.cmd_raw.as_str()));
-                let norm_key = join_ctx_key(tail.iter().map(|r| r.cmd_norm.as_str()));
+            let record_as_prediction_target =
+                !(history_cfg.suppress_exit_127_predictions && exit_code == 127);
 
-                for &(scope_kind, scope_key) in &scopes {
-                    for (ctx_mode, ctx_key) in [(0i64, exact_key.as_str()), (1i64, norm_key.as_str())]
-                    {
-                        if ctx_key.is_empty() {
-                            continue;
+            if record_as_prediction_target && !recent_session.is_empty() {
+                let prev_exit_ok = if recent_session.last().is_some_and(|r| r.exit_code == 0) {
+                    1i64
+                } else {
+                    0i64
+                };
+
+                let mut scopes: Vec<(i64, &str)> = vec![(0, cwd), (2, "")];
+                if let Some(root) = repo_root {
+                    scopes.push((1, root));
+                }
+
+                let max_order = recent_session.len().min(3);
+                for order in 1..=max_order {
+                    let tail = &recent_session[recent_session.len() - order..];
+                    let exact_key = join_ctx_key(tail.iter().map(|r| r.cmd_raw.as_str()));
+                    let norm_key = join_ctx_key(tail.iter().map(|r| r.cmd_norm.as_str()));
+
+                    for &(scope_kind, scope_key) in &scopes {
+                        for (ctx_mode, ctx_key) in
+                            [(0i64, exact_key.as_str()), (1i64, norm_key.as_str())]
+                        {
+                            if ctx_key.is_empty() {
+                                continue;
+                            }
+                            upsert_transition(
+                                &tx,
+                                scope_kind,
+                                scope_key,
+                                order as i64,
+                                ctx_mode,
+                                prev_exit_ok,
+                                ctx_key,
+                                &clean,
+                                ts_ms,
+                                lambda,
+                            )?;
                         }
-                        upsert_transition(
-                            &tx,
-                            scope_kind,
-                            scope_key,
-                            order as i64,
-                            ctx_mode,
-                            prev_exit_ok,
-                            ctx_key,
-                            &clean,
-                            ts_ms,
-                            lambda,
-                        )?;
                     }
                 }
             }
-        }
 
-        tx.commit()?;
+            tx.commit()
+        })?;
         self.inserts_since_prune = self.inserts_since_prune.saturating_add(1);
 
         Ok(Some(RecentCommand {
@@ -1087,86 +1098,87 @@ impl HistoryStore {
         }
 
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut cmds_imported = 0usize;
-        let mut trs_imported = 0usize;
+        let conn = &mut self.conn;
+        let (cmds_imported, trs_imported) = retry_on_busy(|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut cmds_imported = 0usize;
+            let mut trs_imported = 0usize;
 
-        for (idx, (raw_cmd, _desc)) in parsed.commands.iter().enumerate() {
-            let clean = match filter_command(raw_cmd, history_cfg) {
-                HygieneAction::Skip => continue,
-                HygieneAction::Record(s) => s,
-            };
-            let exists_globally: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM unique_commands WHERE scope_kind = 2 AND scope_key = '' AND cmd_raw = ?1)",
-                params![clean],
-                |r| r.get(0),
-            )?;
-            if !exists_globally {
-                let ts = now_ms - (parsed.commands.len() as i64 - idx as i64) * 1000;
-                let norm = normalize_command(&clean);
-                tx.execute(
-                    "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
-                     VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
-                    params![source_key, ts, clean, norm],
+            for (idx, (raw_cmd, _desc)) in parsed.commands.iter().enumerate() {
+                let clean = match filter_command(raw_cmd, history_cfg) {
+                    HygieneAction::Skip => continue,
+                    HygieneAction::Record(s) => s,
+                };
+                let exists_globally: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM unique_commands WHERE scope_kind = 2 AND scope_key = '' AND cmd_raw = ?1)",
+                    params![clean],
+                    |r| r.get(0),
                 )?;
-                upsert_unique_command(&tx, 2, "", &clean, ts, 0, "", 1)?;
-                cmds_imported += 1;
-            }
-        }
-
-        // Seed both compiled workflow steps and explicit `[[transitions]]` into global order-1 transitions.
-        let mut all_edges: Vec<(&str, &str, f64, bool)> = Vec::new();
-        for wf in &parsed.workflow_edges {
-            all_edges.push((&wf.prev_exact, &wf.next_cmd, wf.weight, wf.on_fail));
-        }
-        for tr in &parsed.transitions {
-            all_edges.push((&tr.prev, &tr.next, tr.weight, tr.on_fail));
-        }
-
-        for (raw_prev, raw_next, weight, on_fail) in all_edges {
-            let (HygieneAction::Record(prev), HygieneAction::Record(next)) = (
-                filter_command(raw_prev, history_cfg),
-                filter_command(raw_next, history_cfg),
-            ) else {
-                continue;
-            };
-            let prev_exit_ok = if on_fail { 0i64 } else { 1i64 };
-            let capped_w = weight.clamp(0.5, 3.0);
-            let prev_norm = normalize_command(&prev);
-
-            for (ctx_mode, ctx_key) in [(0i64, prev.as_str()), (1i64, prev_norm.as_str())] {
-                if ctx_key.is_empty() {
-                    continue;
+                if !exists_globally {
+                    let ts = now_ms - (parsed.commands.len() as i64 - idx as i64) * 1000;
+                    let norm = normalize_command(&clean);
+                    tx.execute(
+                        "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
+                         VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
+                        params![source_key, ts, clean, norm],
+                    )?;
+                    upsert_unique_command(&tx, 2, "", &clean, ts, 0, "", 1)?;
+                    cmds_imported += 1;
                 }
-                upsert_weighted_transition(
-                    &tx,
-                    2,
-                    "",
-                    1,
-                    ctx_mode,
-                    prev_exit_ok,
-                    ctx_key,
-                    &next,
-                    now_ms,
-                    capped_w,
-                    lambda,
-                )?;
             }
-            trs_imported += 1;
-        }
 
-        tx.execute(
-            "INSERT INTO imports (source_key, last_hash, imported_at, row_count)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source_key) DO UPDATE SET
-                last_hash = excluded.last_hash,
-                imported_at = excluded.imported_at,
-                row_count = excluded.row_count",
-            params![source_key, content_hash, now_ms, (cmds_imported + trs_imported) as i64],
-        )?;
-        tx.commit()?;
+            let mut all_edges: Vec<(&str, &str, f64, bool)> = Vec::new();
+            for wf in &parsed.workflow_edges {
+                all_edges.push((&wf.prev_exact, &wf.next_cmd, wf.weight, wf.on_fail));
+            }
+            for tr in &parsed.transitions {
+                all_edges.push((&tr.prev, &tr.next, tr.weight, tr.on_fail));
+            }
+
+            for (raw_prev, raw_next, weight, on_fail) in all_edges {
+                let (HygieneAction::Record(prev), HygieneAction::Record(next)) = (
+                    filter_command(raw_prev, history_cfg),
+                    filter_command(raw_next, history_cfg),
+                ) else {
+                    continue;
+                };
+                let prev_exit_ok = if on_fail { 0i64 } else { 1i64 };
+                let capped_w = weight.clamp(0.5, 3.0);
+                let prev_norm = normalize_command(&prev);
+
+                for (ctx_mode, ctx_key) in [(0i64, prev.as_str()), (1i64, prev_norm.as_str())] {
+                    if ctx_key.is_empty() {
+                        continue;
+                    }
+                    upsert_weighted_transition(
+                        &tx,
+                        2,
+                        "",
+                        1,
+                        ctx_mode,
+                        prev_exit_ok,
+                        ctx_key,
+                        &next,
+                        now_ms,
+                        capped_w,
+                        lambda,
+                    )?;
+                }
+                trs_imported += 1;
+            }
+
+            tx.execute(
+                "INSERT INTO imports (source_key, last_hash, imported_at, row_count)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source_key) DO UPDATE SET
+                    last_hash = excluded.last_hash,
+                    imported_at = excluded.imported_at,
+                    row_count = excluded.row_count",
+                params![source_key, content_hash, now_ms, (cmds_imported + trs_imported) as i64],
+            )?;
+            tx.commit()?;
+            Ok((cmds_imported, trs_imported))
+        })?;
         Ok((cmds_imported, trs_imported))
     }
 
@@ -1193,82 +1205,82 @@ impl HistoryStore {
         }
 
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut inserted = 0usize;
-        let mut recent: Vec<RecentCommand> = Vec::new();
+        let conn = &mut self.conn;
+        let inserted = retry_on_busy(|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted = 0usize;
+            let mut recent: Vec<RecentCommand> = Vec::new();
 
-        for (ts_ms, raw) in entries {
-            let clean = match filter_command(raw, history_cfg) {
-                HygieneAction::Skip => continue,
-                HygieneAction::Record(s) => s,
-            };
-            // Deduplicate against already imported identical `(ts_ms, cmd_raw)`.
-            let exists: bool = tx
-                .query_row(
+            for (ts_ms, raw) in entries {
+                let clean = match filter_command(raw, history_cfg) {
+                    HygieneAction::Skip => continue,
+                    HygieneAction::Record(s) => s,
+                };
+                let exists: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM commands WHERE ts_ms = ?1 AND cmd_raw = ?2)",
                     params![ts_ms, clean],
                     |r| r.get(0),
                 )?;
-            let norm = normalize_command(&clean);
-            if !exists {
-                tx.execute(
-                    "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
-                     VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
-                    params![source_key, ts_ms, clean, norm],
-                )?;
-                upsert_unique_command(&tx, 2, "", &clean, *ts_ms, 0, "", 1)?;
-                inserted += 1;
+                let norm = normalize_command(&clean);
+                if !exists {
+                    tx.execute(
+                        "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
+                         VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
+                        params![source_key, ts_ms, clean, norm],
+                    )?;
+                    upsert_unique_command(&tx, 2, "", &clean, *ts_ms, 0, "", 1)?;
+                    inserted += 1;
 
-                let max_order = recent.len().min(2);
-                for order in 1..=max_order {
-                    let tail = &recent[recent.len() - order..];
-                    let exact_key = join_ctx_key(tail.iter().map(|r| r.cmd_raw.as_str()));
-                    let norm_key = join_ctx_key(tail.iter().map(|r| r.cmd_norm.as_str()));
-                    for (ctx_mode, ctx_key) in
-                        [(0i64, exact_key.as_str()), (1i64, norm_key.as_str())]
-                    {
-                        if ctx_key.is_empty() {
-                            continue;
+                    let max_order = recent.len().min(2);
+                    for order in 1..=max_order {
+                        let tail = &recent[recent.len() - order..];
+                        let exact_key = join_ctx_key(tail.iter().map(|r| r.cmd_raw.as_str()));
+                        let norm_key = join_ctx_key(tail.iter().map(|r| r.cmd_norm.as_str()));
+                        for (ctx_mode, ctx_key) in
+                            [(0i64, exact_key.as_str()), (1i64, norm_key.as_str())]
+                        {
+                            if ctx_key.is_empty() {
+                                continue;
+                            }
+                            upsert_transition(
+                                &tx,
+                                2,
+                                "",
+                                order as i64,
+                                ctx_mode,
+                                1,
+                                ctx_key,
+                                &clean,
+                                *ts_ms,
+                                lambda,
+                            )?;
                         }
-                        upsert_transition(
-                            &tx,
-                            2,
-                            "",
-                            order as i64,
-                            ctx_mode,
-                            1,
-                            ctx_key,
-                            &clean,
-                            *ts_ms,
-                            lambda,
-                        )?;
                     }
+                }
+
+                recent.push(RecentCommand {
+                    cmd_raw: clean,
+                    cmd_norm: norm,
+                    exit_code: 0,
+                });
+                if recent.len() > 3 {
+                    recent.remove(0);
                 }
             }
 
-            recent.push(RecentCommand {
-                cmd_raw: clean,
-                cmd_norm: norm,
-                exit_code: 0,
-            });
-            if recent.len() > 3 {
-                recent.remove(0);
-            }
-        }
-
-        let now_ms = now_epoch_ms();
-        tx.execute(
-            "INSERT INTO imports (source_key, last_hash, imported_at, row_count)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source_key) DO UPDATE SET
-                last_hash = excluded.last_hash,
-                imported_at = excluded.imported_at,
-                row_count = excluded.row_count",
-            params![source_key, content_hash, now_ms, inserted as i64],
-        )?;
-        tx.commit()?;
+            let now_ms = now_epoch_ms();
+            tx.execute(
+                "INSERT INTO imports (source_key, last_hash, imported_at, row_count)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source_key) DO UPDATE SET
+                    last_hash = excluded.last_hash,
+                    imported_at = excluded.imported_at,
+                    row_count = excluded.row_count",
+                params![source_key, content_hash, now_ms, inserted as i64],
+            )?;
+            tx.commit()?;
+            Ok(inserted)
+        })?;
         Ok(inserted)
     }
 
@@ -1346,117 +1358,111 @@ impl HistoryStore {
         let (db_before, wal_before) = self.disk_usage_bytes();
         let bytes_before = db_before + wal_before;
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
+        let conn = &mut self.conn;
+        let (commands_deleted, transitions_deleted, unique_rebuilt) = retry_on_busy(|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut commands_deleted = 0usize;
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut commands_deleted = 0usize;
-
-        // 1. Prune raw `commands` older than `max_age_days`.
-        if history_cfg.max_age_days > 0 {
-            let cutoff_ms = now_ms.saturating_sub(
-                (history_cfg.max_age_days as i64).saturating_mul(86_400_000),
-            );
-            commands_deleted +=
-                tx.execute("DELETE FROM commands WHERE ts_ms < ?1", params![cutoff_ms])?;
-        }
-
-        // 2. Cap raw `commands` at `max_commands` (keeping newest).
-        if history_cfg.max_commands > 0 {
-            let remaining: i64 =
-                tx.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
-            if remaining as usize > history_cfg.max_commands {
-                commands_deleted += tx.execute(
-                    "DELETE FROM commands
-                     WHERE id NOT IN (
-                         SELECT id FROM commands ORDER BY ts_ms DESC, id DESC LIMIT ?1
-                     )",
-                    params![history_cfg.max_commands as i64],
-                )?;
+            if history_cfg.max_age_days > 0 {
+                let cutoff_ms = now_ms.saturating_sub(
+                    (history_cfg.max_age_days as i64).saturating_mul(86_400_000),
+                );
+                commands_deleted +=
+                    tx.execute("DELETE FROM commands WHERE ts_ms < ?1", params![cutoff_ms])?;
             }
-        }
 
-        // 3. Prune stale `transitions` whose lazily-decayed weight has fallen below `min_transition_weight`.
-        let mut transitions_deleted = 0usize;
-        if history_cfg.min_transition_weight > 0.0 {
-            let stale_rowids: Vec<i64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT rowid, decayed_count, last_ts_ms FROM transitions",
-                )?;
-                let mut dead = Vec::new();
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let rowid: i64 = row.get(0)?;
-                    let w: f64 = row.get(1)?;
-                    let last_ts: i64 = row.get(2)?;
-                    let dt = (now_ms - last_ts).max(0) as f64;
-                    let eff = w * (-lambda * dt).exp();
-                    if eff < history_cfg.min_transition_weight {
-                        dead.push(rowid);
+            if history_cfg.max_commands > 0 {
+                let remaining: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+                if remaining as usize > history_cfg.max_commands {
+                    commands_deleted += tx.execute(
+                        "DELETE FROM commands
+                         WHERE id NOT IN (
+                             SELECT id FROM commands ORDER BY ts_ms DESC, id DESC LIMIT ?1
+                         )",
+                        params![history_cfg.max_commands as i64],
+                    )?;
+                }
+            }
+
+            let mut transitions_deleted = 0usize;
+            if history_cfg.min_transition_weight > 0.0 {
+                let stale_rowids: Vec<i64> = {
+                    let mut stmt =
+                        tx.prepare("SELECT rowid, decayed_count, last_ts_ms FROM transitions")?;
+                    let mut dead = Vec::new();
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let rowid: i64 = row.get(0)?;
+                        let w: f64 = row.get(1)?;
+                        let last_ts: i64 = row.get(2)?;
+                        let dt = (now_ms - last_ts).max(0) as f64;
+                        let eff = w * (-lambda * dt).exp();
+                        if eff < history_cfg.min_transition_weight {
+                            dead.push(rowid);
+                        }
+                    }
+                    dead
+                };
+
+                if !stale_rowids.is_empty() {
+                    let mut del_stmt = tx.prepare("DELETE FROM transitions WHERE rowid = ?1")?;
+                    for rid in stale_rowids {
+                        transitions_deleted += del_stmt.execute(params![rid])?;
                     }
                 }
-                dead
-            };
+            }
 
-            if !stale_rowids.is_empty() {
-                let mut del_stmt = tx.prepare("DELETE FROM transitions WHERE rowid = ?1")?;
-                for rid in stale_rowids {
-                    transitions_deleted += del_stmt.execute(params![rid])?;
+            if history_cfg.max_transitions > 0 {
+                let tr_count: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM transitions", [], |r| r.get(0))?;
+                if tr_count as usize > history_cfg.max_transitions {
+                    let excess = tr_count - history_cfg.max_transitions as i64;
+                    transitions_deleted += tx.execute(
+                        "DELETE FROM transitions
+                         WHERE rowid IN (
+                             SELECT rowid FROM transitions
+                             ORDER BY decayed_count ASC, last_ts_ms ASC
+                             LIMIT ?1
+                         )",
+                        params![excess],
+                    )?;
                 }
             }
-        }
 
-        // 4. Enforce hard `max_transitions` ceiling (dropping lowest decayed_count / oldest).
-        if history_cfg.max_transitions > 0 {
-            let tr_count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM transitions", [], |r| r.get(0))?;
-            if tr_count as usize > history_cfg.max_transitions {
-                let excess = tr_count - history_cfg.max_transitions as i64;
-                transitions_deleted += tx.execute(
-                    "DELETE FROM transitions
-                     WHERE rowid IN (
-                         SELECT rowid FROM transitions
-                         ORDER BY decayed_count ASC, last_ts_ms ASC
-                         LIMIT ?1
-                     )",
-                    params![excess],
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('last_pruned_at', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![now_ms.to_string()],
+            )?;
+
+            let unique_rebuilt = commands_deleted > 0;
+            if unique_rebuilt {
+                tx.execute("DELETE FROM unique_commands", [])?;
+                tx.execute(
+                    "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                     SELECT 0, cwd, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                     FROM commands WHERE cwd != '' GROUP BY cwd, cmd_raw",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                     SELECT 1, repo_root, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                     FROM commands WHERE repo_root IS NOT NULL AND repo_root != '' GROUP BY repo_root, cmd_raw",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                     SELECT 2, '', cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                     FROM commands GROUP BY cmd_raw",
+                    [],
                 )?;
             }
-        }
+            tx.commit()?;
+            Ok((commands_deleted, transitions_deleted, unique_rebuilt))
+        })?;
 
-        // Update maintenance bookmark and atomically resync `unique_commands` inside the same
-        // IMMEDIATE transaction so concurrent readers never observe partial state.
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('last_pruned_at', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![now_ms.to_string()],
-        )?;
-
-        let unique_rebuilt = commands_deleted > 0;
-        if unique_rebuilt {
-            tx.execute("DELETE FROM unique_commands", [])?;
-            tx.execute(
-                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
-                 SELECT 0, cwd, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
-                 FROM commands WHERE cwd != '' GROUP BY cwd, cmd_raw",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
-                 SELECT 1, repo_root, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
-                 FROM commands WHERE repo_root IS NOT NULL AND repo_root != '' GROUP BY repo_root, cmd_raw",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
-                 SELECT 2, '', cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
-                 FROM commands GROUP BY cmd_raw",
-                [],
-            )?;
-        }
-        tx.commit()?;
-
-        // 6. Reclaim freed SQLite pages and truncate oversized WAL files without stalling tabs.
+        // 6. Reclaim freed SQLite pages and checkpoint WAL cleanly without stalling concurrent tabs.
         if full_vacuum {
             let _ = self
                 .conn
@@ -1465,7 +1471,12 @@ impl HistoryStore {
             if commands_deleted > 0 || transitions_deleted > 0 {
                 let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
             }
-            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let (_, cur_wal) = self.disk_usage_bytes();
+            if cur_wal > 4 * 1024 * 1024 {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            } else {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
         }
 
         self.inserts_since_prune = 0;
@@ -1500,6 +1511,40 @@ impl HistoryStore {
         let wal = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         (db, wal)
     }
+}
+
+/// Retry a short SQLite operation on transient `SQLITE_BUSY` / `SQLITE_LOCKED` with bounded
+/// backoff (protects simultaneous cold-startup DDL and burst multi-process writers on slow CI I/O).
+fn retry_on_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_sqlite_busy(&e) && attempt < 6 => {
+                attempt += 1;
+                let jitter = (std::process::id() as u64 + attempt as u64 * 17) % 35;
+                let delay_ms = (25u64 * attempt as u64) + jitter;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

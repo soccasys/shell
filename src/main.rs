@@ -98,7 +98,7 @@ fn main() -> Result<ExitCode> {
         let playbook =
             playbook_loader.load_for_dir(&state.cwd, repo_root_path.as_deref(), &cfg.project_commands);
 
-        let outcome = run_prompt_turn(
+        let outcome = match run_prompt_turn(
             &state,
             &cfg,
             &history,
@@ -106,7 +106,16 @@ fn main() -> Result<ExitCode> {
             &recent_session,
             &mut path_index,
             last_duration_ms,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(sig) = pending_termination_signal() {
+                    PromptTurnOutcome::Signal(sig as i32)
+                } else {
+                    return Err(e.into());
+                }
+            }
+        };
 
         match outcome {
             PromptTurnOutcome::Exit => break,

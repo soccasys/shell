@@ -174,45 +174,56 @@ pub fn run_prompt_turn(
     let var_names: Vec<String> = state.vars.keys().cloned().collect();
 
     loop {
-        // Draw either full-screen modal (alt screen) or dynamic inline viewport.
-        if app.is_modal_open() {
-            if modal_term.is_none() {
-                clear_inline_region(&mut inline_term, inline_height)?;
-                guard.enter_alt()?;
-                modal_term = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
-            }
-            if let Some(mt) = &mut modal_term {
-                mt.draw(|f| draw_modal(f, &app))?;
-            }
-        } else {
-            if modal_term.take().is_some() {
-                guard.leave_alt()?;
-                inline_height = app.desired_inline_height(term_h);
-                inline_term = build_inline_terminal(inline_height)?;
-            }
-            let wanted_h = app.desired_inline_height(term_h);
-            if wanted_h != inline_height {
-                clear_inline_region(&mut inline_term, inline_height)?;
-                inline_height = wanted_h;
-                inline_term = build_inline_terminal(inline_height)?;
-            }
-            inline_term.draw(|f| {
-                draw_inline(f, &app, |cmd| {
-                    state.aliases.contains_key(cmd)
-                        || path_index.contains(cmd)
-                        || (cmd.contains('/') && state.resolve_executable(cmd).is_some())
-                })
-            })?;
-        }
-
-        // Check for graceful termination signal (SIGHUP / SIGTERM) before waiting.
+        // Check for graceful termination signal (SIGHUP / SIGTERM) before drawing or waiting.
         if let Some(sig) = pending_termination_signal() {
             if modal_term.take().is_some() {
-                guard.leave_alt()?;
+                let _ = guard.leave_alt();
             }
-            clear_inline_region(&mut inline_term, inline_height)?;
+            let _ = clear_inline_region(&mut inline_term, inline_height);
             drop(guard);
             return Ok(PromptTurnOutcome::Signal(sig as i32));
+        }
+
+        // Draw either full-screen modal (alt screen) or dynamic inline viewport.
+        let draw_res: io::Result<()> = (|| {
+            if app.is_modal_open() {
+                if modal_term.is_none() {
+                    clear_inline_region(&mut inline_term, inline_height)?;
+                    guard.enter_alt()?;
+                    modal_term = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+                }
+                if let Some(mt) = &mut modal_term {
+                    mt.draw(|f| draw_modal(f, &app))?;
+                }
+            } else {
+                if modal_term.take().is_some() {
+                    guard.leave_alt()?;
+                    inline_height = app.desired_inline_height(term_h);
+                    inline_term = build_inline_terminal(inline_height)?;
+                }
+                let wanted_h = app.desired_inline_height(term_h);
+                if wanted_h != inline_height {
+                    clear_inline_region(&mut inline_term, inline_height)?;
+                    inline_height = wanted_h;
+                    inline_term = build_inline_terminal(inline_height)?;
+                }
+                inline_term.draw(|f| {
+                    draw_inline(f, &app, |cmd| {
+                        state.aliases.contains_key(cmd)
+                            || path_index.contains(cmd)
+                            || (cmd.contains('/') && state.resolve_executable(cmd).is_some())
+                    })
+                })?;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = draw_res {
+            if let Some(sig) = pending_termination_signal() {
+                drop(guard);
+                return Ok(PromptTurnOutcome::Signal(sig as i32));
+            }
+            return Err(e);
         }
 
         // Poll with short timeout so SIGHUP/SIGTERM and async Git dirty updates are handled
@@ -228,15 +239,15 @@ pub fn run_prompt_turn(
                 }
                 continue;
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                continue;
-            }
+            Err(_) if pending_termination_signal().is_some() => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
             Ok(true) => {}
         }
 
         let ev = match event::read() {
             Ok(ev) => ev,
+            Err(_) if pending_termination_signal().is_some() => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };

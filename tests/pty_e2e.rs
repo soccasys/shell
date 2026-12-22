@@ -211,8 +211,12 @@ fn interactive_pty_sigterm_exits_cleanly_and_restores_termios() {
     };
 
     // Assert exit code == 128 + SIGTERM (143) and PTY termios restored out of raw mode (ICANON + ECHO).
+    // On macOS, BSD revokes the slave pty vnode when the session leader exits (ENOTTY), so fall
+    // back to querying the still-open master fd.
     assert_eq!(status.code(), Some(128 + libc::SIGTERM));
-    let termios = tcgetattr(unsafe { BorrowedFd::borrow_raw(slave_check_fd) }).unwrap();
+    let termios = tcgetattr(unsafe { BorrowedFd::borrow_raw(slave_check_fd) })
+        .or_else(|_| tcgetattr(unsafe { BorrowedFd::borrow_raw(master_writer.as_raw_fd()) }))
+        .expect("tcgetattr on PTY slave or master");
     assert!(
         termios.local_flags.contains(LocalFlags::ICANON),
         "expected ICANON restored after SIGTERM"
@@ -330,8 +334,10 @@ fn interactive_pty_sighup_restores_termios_and_terminates_background_jobs() {
 
     assert_eq!(status.code(), Some(128 + libc::SIGHUP));
 
-    // Verify PTY termios restored cleanly out of raw mode.
-    let termios = tcgetattr(unsafe { BorrowedFd::borrow_raw(slave_check_fd) }).unwrap();
+    // Verify PTY termios restored cleanly out of raw mode (slave or master fallback on macOS).
+    let termios = tcgetattr(unsafe { BorrowedFd::borrow_raw(slave_check_fd) })
+        .or_else(|_| tcgetattr(unsafe { BorrowedFd::borrow_raw(master_writer.as_raw_fd()) }))
+        .expect("tcgetattr on PTY slave or master");
     assert!(termios.local_flags.contains(LocalFlags::ICANON));
     assert!(termios.local_flags.contains(LocalFlags::ECHO));
 

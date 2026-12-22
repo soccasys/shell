@@ -168,7 +168,7 @@ Before any executed command touches SQLite:
 
 ### 5.2 SQLite WAL Schema
 
-SQLite runs with `PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000; PRAGMA foreign_keys = ON;`, checks existing pragmas/tables read-only on `open()` so simultaneous shell startups take zero write locks, and executes **every** write transaction with `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) so SQLite honors `busy_timeout` instead of aborting mid-transaction on read→write lock upgrades (`FR-10`, `NFR-4`, `NFR-6`).
+SQLite runs with `PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`, checks existing pragmas/tables read-only on `open()` so simultaneous shell startups take zero write locks, and executes **every** write transaction with `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) wrapped in a bounded jittered `SQLITE_BUSY` retry helper so burst multi-process writers serialize cleanly even on slow virtualized disks (`FR-10`, `NFR-4`, `NFR-6`).
 
 ```sql
 -- Raw execution log (one row per recorded command; feeds deduplicated Up-history, Ctrl+R, and Markov rebuilds)
@@ -482,7 +482,7 @@ show_prediction_hints = true                    # Right-aligned trigger/confiden
 | **Invalid `config.toml` on startup** | Print actionable file/line parse error to stderr and fall back cleanly to built-in defaults (or fail fast when `--config` was passed explicitly) so the user is never locked out of a shell. |
 | **Error in `~/.config/shell/rc`** | Report line number and syntax/runtime diagnostic to stderr, continue remaining valid lines or stop RC execution cleanly, and still launch the interactive prompt (`FR-23`). |
 | **Malformed, oversized, or hostile `.shell/commands.toml`** | Skip the offending file/entry cleanly (never executing anything and never stalling prompt render), recording a non-fatal warning inspectable via `history` diagnostics (`FR-14`, `NFR-5`). |
-| **SQLite database locked / read-only / corrupt** | Retry up to `busy_timeout = 2000 ms` using `BEGIN IMMEDIATE` write transactions; if still unavailable or unwritable on startup, emit a one-time non-fatal warning and degrade cleanly to in-memory session history without crashing or blocking command execution. |
+| **SQLite database locked / read-only / corrupt** | Retry up to `busy_timeout = 5000 ms` with `BEGIN IMMEDIATE` write transactions and bounded jittered `SQLITE_BUSY` retry; if still unavailable or unwritable on startup, emit a one-time non-fatal warning and degrade cleanly to in-memory session history without crashing or blocking command execution. |
 | **Slow filesystem or huge Git repo** | `PromptWorker` exceeds `git_timeout_ms` (`50 ms`) → omit/defer Git indicator for that prompt cycle without stalling keystrokes (`NFR-2`). |
 | **Terminal panic or `SIGTERM`/`SIGHUP`** | Installed panic hook + RAII terminal guard unconditionally disable raw mode, disable bracketed paste, leave alternate screen if active, restore cursor visibility, and restore foreground `termios` (`§3.7`). |
 | **Non-UTF-8 paths, env vars, or child output** | Child process output flows raw to the host TTY untouched; filenames and captured substitution output decode safely with lossy UTF-8 where displayed in TUI drawers without panicking. |
