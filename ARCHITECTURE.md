@@ -168,7 +168,7 @@ Before any executed command touches SQLite:
 
 ### 5.2 SQLite WAL Schema
 
-SQLite runs with `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500; PRAGMA foreign_keys = ON;` so concurrent terminal sessions read and write simultaneously without blocking or corrupting state (`FR-10`, `NFR-4`).
+SQLite runs with `PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500; PRAGMA foreign_keys = ON;` so concurrent terminal sessions read and write simultaneously without blocking or corrupting state, and deleted pages can be reclaimed incrementally without full-database locks (`FR-10`, `NFR-4`, `NFR-6`).
 
 ```sql
 -- Raw execution log (one row per recorded command; feeds deduplicated Up-history, Ctrl+R, and Markov rebuilds)
@@ -187,7 +187,6 @@ CREATE TABLE commands (
 CREATE INDEX idx_commands_cwd_ts    ON commands (cwd, ts_ms DESC);
 CREATE INDEX idx_commands_repo_ts   ON commands (repo_root, ts_ms DESC);
 CREATE INDEX idx_commands_ts        ON commands (ts_ms DESC);
-CREATE INDEX idx_commands_raw_ts    ON commands (cmd_raw, ts_ms DESC);
 
 -- Pre-aggregated variable-order Markov transition table updated transactionally on every command insert
 -- Enables O(K) sub-millisecond Down-arrow scoring without scanning 100k raw rows
@@ -235,7 +234,24 @@ CREATE TABLE imports (
     imported_at   INTEGER NOT NULL,
     row_count     INTEGER NOT NULL
 );
+
+-- Maintenance bookmarks (e.g. 'last_pruned_at')
+CREATE TABLE meta (
+    key           TEXT PRIMARY KEY,
+    value         TEXT NOT NULL
+);
 ```
+
+### 5.2a Bounded Retention, Decay Pruning & Page Reclamation (`FR-10`, `NFR-6`)
+
+To prevent multi-year unbounded disk growth—especially in `transitions`, which upserts up to 18 rows per command—`HistoryStore::prune` enforces four bounded rules inside a single transaction, triggered lazily via `maybe_lazy_prune` (at most once every `24h` or `1,000` recorded commands) or on demand via `history prune [--vacuum]`:
+
+1. **Raw Command Retention:** Deletes `commands` older than `max_age_days` (default `365`, `0` = unlimited) and trims oldest excess rows above `max_commands` (default `100_000`, `0` = unlimited), rebuilding `unique_commands` whenever any raw rows are removed.
+2. **Decay-Floor Transition Pruning:** Removes every transition whose lazily-decayed weight has fallen below `min_transition_weight` (default `0.01`, mathematically negligible for scoring):
+   $$w \cdot e^{-\lambda (t_{\text{now}} - t_{\text{last}})} < w_{\min}$$
+   followed by a hard `max_transitions` ceiling (default `200_000`, dropping lowest `decayed_count` / oldest first).
+3. **Incremental Page Reclamation:** Periodic maintenance executes `PRAGMA incremental_vacuum(256)` (when rows were deleted) and `PRAGMA wal_checkpoint(TRUNCATE)` to return freed pages and collapse WAL growth to zero without stalling concurrent shells; explicit `history prune --vacuum` runs full `VACUUM` compaction.
+4. **Inspection (`history stats`):** Reports exact row counts (`commands`, `unique_commands`, `transitions`), on-disk `.db` + `.db-wal` byte sizes, and last prune age.
 
 ### 5.3 Deduplicated `Up` History Query Strategy
 
@@ -407,6 +423,11 @@ ignorespace = true                              # Leading space skips recording
 suppress_exit_127_predictions = true            # Exclude command-not-found typos from Down predictions
 redact_mode = "skip"                            # "skip" | "scrub" | "off"
 extra_redact_patterns = []                      # Optional additional regexes
+max_commands = 100000                           # Max raw command rows retained (0 = unlimited)
+max_age_days = 365                              # Max age in days for raw commands (0 = unlimited)
+max_transitions = 200000                        # Max Markov transition rows retained (0 = unlimited)
+min_transition_weight = 0.01                    # Prune transitions decayed below this floor
+auto_prune = true                               # Lazy maintenance every 24h or 1,000 inserts
 
 [project_commands]
 enabled = true                                  # Read-only .shell/commands.toml suggestions

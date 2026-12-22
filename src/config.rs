@@ -98,6 +98,16 @@ pub struct HistoryConfig {
     pub suppress_exit_127_predictions: bool,
     pub redact_mode: RedactMode,
     pub extra_redact_patterns: Vec<String>,
+    /// Maximum raw command rows retained (`0` = unlimited). Default: `100_000`.
+    pub max_commands: usize,
+    /// Maximum age in days for raw command rows (`0` = unlimited). Default: `365`.
+    pub max_age_days: u64,
+    /// Maximum pre-aggregated Markov transition rows retained (`0` = unlimited). Default: `200_000`.
+    pub max_transitions: usize,
+    /// Transitions whose exponentially decayed weight drops below this floor are pruned. Default: `0.01`.
+    pub min_transition_weight: f64,
+    /// Enable lazy periodic maintenance (once per 24h or 1,000 inserts). Default: `true`.
+    pub auto_prune: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +175,11 @@ struct RawHistoryConfig {
     suppress_exit_127_predictions: Option<bool>,
     redact_mode: Option<RedactMode>,
     extra_redact_patterns: Option<Vec<String>>,
+    max_commands: Option<usize>,
+    max_age_days: Option<u64>,
+    max_transitions: Option<usize>,
+    min_transition_weight: Option<f64>,
+    auto_prune: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -334,6 +349,11 @@ impl Config {
                     .unwrap_or(true),
                 redact_mode: raw.history.redact_mode.unwrap_or(RedactMode::Skip),
                 extra_redact_patterns: raw.history.extra_redact_patterns.unwrap_or_default(),
+                max_commands: raw.history.max_commands.unwrap_or(100_000),
+                max_age_days: raw.history.max_age_days.unwrap_or(365),
+                max_transitions: raw.history.max_transitions.unwrap_or(200_000),
+                min_transition_weight: raw.history.min_transition_weight.unwrap_or(0.01),
+                auto_prune: raw.history.auto_prune.unwrap_or(true),
             },
             project_commands: ProjectCommandsConfig {
                 enabled: project_enabled,
@@ -381,6 +401,11 @@ impl Config {
                 suppress_exit_127_predictions: true,
                 redact_mode: RedactMode::Skip,
                 extra_redact_patterns: Vec::new(),
+                max_commands: 100_000,
+                max_age_days: 365,
+                max_transitions: 200_000,
+                min_transition_weight: 0.01,
+                auto_prune: true,
             },
             project_commands: ProjectCommandsConfig {
                 enabled: true,
@@ -472,6 +497,15 @@ impl Config {
             return Err(ConfigError::Validation {
                 field: "project_commands.max_entries".into(),
                 reason: "must be within 1..=4096".into(),
+            });
+        }
+        if !(self.history.min_transition_weight.is_finite()
+            && self.history.min_transition_weight >= 0.0
+            && self.history.min_transition_weight < 1.0)
+        {
+            return Err(ConfigError::Validation {
+                field: "history.min_transition_weight".into(),
+                reason: "must be finite and within [0.0, 1.0)".into(),
             });
         }
         for (i, pat) in self.history.extra_redact_patterns.iter().enumerate() {

@@ -568,6 +568,7 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, app: &PromptApp) {
         ("BUILT-IN PLAYBOOK & HISTORY COMMANDS", ""),
         ("history import --bash|--zsh", "Idempotently seed global history & transitions"),
         ("history export --project", "Generate starter .shell/commands.toml from repo history"),
+        ("history stats / prune [--vacuum]", "Inspect DB size & prune old commands / decayed transitions"),
         ("jobs / fg / bg", "Manage background & Ctrl+Z suspended jobs"),
     ];
 

@@ -56,7 +56,7 @@ Developers spend hours every day repeating directory-specific workflows in a UNI
 - **FR-4 (Essential Built-In Commands):** `shell` must provide built-in implementations for:
   - Navigation & environment: `cd` (supporting `-`, `~`, `$OLDPWD`), `pwd`, `export`, `unset`, `set` (minimal POSIX flags such as `-e` / `+e`), `alias`, `unalias`, `source` / `.`.
   - Inspection & scripting primitives: `echo`, `printf`, `type`, `true`, `false`, `test` / `[`, `exit`.
-  - Job control & history: `jobs`, `fg`, `bg`, `history` (including `history import` and search/prune subcommands).
+  - Job control & history: `jobs`, `fg`, `bg`, `history` (including `history import`, `history export --project`, `history stats`, `history prune [--vacuum]`, and `history search`).
 - **FR-5 (Native TTY Execution & POSIX Job Control):**
   - Foreground commands must inherit the real host TTY directly with proper terminal foreground process group ownership (`tcsetpgrp`) so interactive applications (`vim`, `less`, `htop`, `ssh`, `sudo`, TUI programs) work identically to bash/zsh.
   - Background execution (`cmd &`), suspension (`Ctrl+Z` / `SIGTSTP`), interruption (`Ctrl+C` / `SIGINT` delivered only to the foreground process group, never killing the interactive shell), and resumption (`fg`, `bg`, `jobs`) must be supported cleanly.
@@ -123,9 +123,10 @@ stateDiagram-v2
 
 ### 3.3 History Persistence, Multi-Session Sync, Hygiene & Import
 
-- **FR-10 (Persistent, Concurrent Multi-Session History):**
+- **FR-10 (Persistent, Concurrent Multi-Session History & Bounded Retention):**
   - Every interactive execution (command text, canonical working directory, detected Git repository root if any, session identifier, UTC timestamp, exit status, and duration) must be persisted locally in a crash-safe, concurrent-access store so multiple open terminal tabs/windows in the same directory share new history entries and prediction transitions automatically without lock errors or file corruption.
   - Up-arrow history browsing deduplicates repeated commands (surfacing the most recent timestamp), while the underlying execution log retains every occurrence so Markov transition frequencies remain accurate.
+  - On-disk storage must stay bounded over multi-year usage via configurable retention limits (default `max_commands = 100_000`, `max_age_days = 365`, `0` = unlimited), exponential decay-floor pruning of stale transitions whose decayed weight falls below `min_transition_weight` (default `0.01`, plus hard `max_transitions = 200_000` cap), lazy periodic maintenance (at most once per 24 hours or 1,000 recorded commands) with incremental page reclamation, and explicit `history stats` and `history prune [--vacuum]` builtins.
 - **FR-11 (Directory Canonicalization & Git Root Detection):**
   - Working directories recorded for history and prediction must be canonicalized (resolving symlinks) so accessing the same project via a symlinked path shares the same directory history.
   - When inside a Git repository, `shell` must detect the canonical repository root automatically (without stalling the prompt on large trees) to power the `dir > repo > global` hierarchy.
@@ -194,7 +195,7 @@ stateDiagram-v2
 - **NFR-3 (Native Terminal & PTY Fidelity):** Foreground interactive programs (`vim`, `less`, `htop`, `ssh`, `tmux`, `agent`) must receive unobstructed stdin/stdout/stderr TTY control, accurate `SIGWINCH` delivery, and proper `SIGINT`/`SIGTSTP` job-control signals.
 - **NFR-4 (Data Integrity & Multi-Session Safety):** History and transition storage must survive sudden terminal closures (`SIGHUP`), power loss, and concurrent writes from multiple simultaneous shell sessions without database corruption or lost prior history.
 - **NFR-5 (Privacy & Security Boundary):** Zero network calls and zero telemetry. History storage directories and files must use owner-only permissions (`0700` / `0600`). Secret redaction (`FR-12`) must run prior to disk persistence. Repository-bundled `.shell/commands.toml` files (`FR-14`) must be treated as untrusted read-only data: zero auto-execution, strict sanitization of control characters and ANSI escape sequences, and strict file-size/entry caps.
-- **NFR-6 (Resource Footprint):** Idle interactive shell resident memory (excluding child processes) should stay under **25 MiB**, and inline drawer/modal rendering must bound memory strictly regardless of total history size.
+- **NFR-6 (Resource & Storage Footprint):** Idle interactive shell resident memory (excluding child processes) should stay under **25 MiB**, inline drawer/modal rendering must bound memory strictly regardless of total history size, and on-disk history storage must stay bounded over long-term daily use via configurable retention caps, decay-floor transition pruning, and incremental SQLite page reclamation.
 - **NFR-7 (Deterministic Headless Testability):** Lexing, parsing, expansion, pipeline/redirection execution, POSIX builtins, Markov transition scoring, per-directory/repo/global history queries, project playbook merging/sanitization, secret redaction, history import, and `ratatui` inline/modal state & rendering must all be testable deterministically under `cargo test` without requiring a real human TTY.
 
 ---

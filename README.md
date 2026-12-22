@@ -61,6 +61,8 @@ shell --history-db /path/hist.db   # Custom SQLite history database path
 
 ```bash
 history 30                         # Print recent history entries
+history stats                      # Show row counts, DB + WAL disk usage, and last prune time
+history prune [--vacuum]           # Prune expired/excess rows and decayed transitions (opt. VACUUM)
 history import --bash              # Idempotently import ~/.bash_history
 history import --zsh               # Idempotently import ~/.zsh_history
 history export --project           # Print starter .shell/commands.toml from repo history

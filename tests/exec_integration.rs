@@ -128,4 +128,21 @@ fn history_import_and_export_builtins_work_via_cli() {
     assert!(stdout.contains("imported 2 bash history entries"));
     assert!(stdout.contains("git status"));
     assert!(stdout.contains("cargo test"));
+
+    // Verify `history stats` and `history prune --vacuum`.
+    let out2 = Command::new(shell_bin())
+        .args([
+            "--no-rc",
+            "--history-db",
+            &db.display().to_string(),
+            "-c",
+            "history stats && history prune --vacuum",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    let s2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(s2.contains("commands:"));
+    assert!(s2.contains("disk usage:"));
+    assert!(s2.contains("pruned "));
 }

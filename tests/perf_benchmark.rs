@@ -223,10 +223,19 @@ fn benchmark_100k_history_latency_startup_and_rss() {
     let cfg = Config::default_for_tests(db_path.clone());
 
     let t_seed = Instant::now();
-    let store = seed_100k_db(&db_path);
+    let mut store = seed_100k_db(&db_path);
     assert_eq!(store.command_count().unwrap(), 100_000);
+    let st = store.stats().unwrap();
     println!("\n=== shell Performance Benchmark (100,000 rows, SQLite WAL) ===");
-    println!("Seeded 100,000 commands + >10,000 transitions in {}", fmt_ms(t_seed.elapsed()));
+    println!(
+        "Seeded 100,000 commands ({} unique, {} transitions) in {} — disk: {:.2} MiB (db {:.2} MiB + wal {:.2} MiB)",
+        st.unique_commands_count,
+        st.transitions_count,
+        fmt_ms(t_seed.elapsed()),
+        (st.db_bytes + st.wal_bytes) as f64 / (1024.0 * 1024.0),
+        st.db_bytes as f64 / (1024.0 * 1024.0),
+        st.wal_bytes as f64 / (1024.0 * 1024.0),
+    );
 
     // Prepare a realistic .shell/commands.toml playbook.
     let repo_dir = tmp.path().join("repo-0");
@@ -415,4 +424,16 @@ steps = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "carg
             );
         }
     }
+
+    // 11. Measure maintenance prune latency on 100k rows
+    let t_prune = Instant::now();
+    let pr = store.prune(now_ms, &cfg.history, &cfg.predict, false).unwrap();
+    println!(
+        "Lazy prune pass on 100k rows: {} (deleted {} cmds, {} transitions; disk {:.2} MiB -> {:.2} MiB)",
+        fmt_ms(t_prune.elapsed()),
+        pr.commands_deleted,
+        pr.transitions_deleted,
+        pr.bytes_before as f64 / (1024.0 * 1024.0),
+        pr.bytes_after as f64 / (1024.0 * 1024.0),
+    );
 }

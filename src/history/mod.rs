@@ -9,6 +9,7 @@ pub use git_root::{canonical_dir_string, canonicalize_dir, find_git_root};
 pub use hygiene::{HygieneAction, filter_command};
 pub use import::{ImportError, import_bash_history, import_zsh_history};
 pub use store::{
-    FrequencyRow, HistoryCandidate, HistoryError, HistoryStore, RecentCommand, ScopeFilter,
-    ScopeKind, TransitionRow, decay_lambda_per_ms, fuzzy_match_score, join_ctx_key, now_epoch_ms,
+    FrequencyRow, HistoryCandidate, HistoryError, HistoryStats, HistoryStore, PruneReport,
+    RecentCommand, ScopeFilter, ScopeKind, TransitionRow, decay_lambda_per_ms, fuzzy_match_score,
+    join_ctx_key, now_epoch_ms,
 };

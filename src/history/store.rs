@@ -131,11 +131,38 @@ pub enum HistoryError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+/// Storage and retention telemetry returned by [`HistoryStore::stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryStats {
+    pub commands_count: i64,
+    pub unique_commands_count: i64,
+    pub transitions_count: i64,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub oldest_ts_ms: Option<i64>,
+    pub newest_ts_ms: Option<i64>,
+    pub last_pruned_at_ms: Option<i64>,
+}
+
+/// Summary returned by [`HistoryStore::prune`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    pub commands_deleted: usize,
+    pub transitions_deleted: usize,
+    pub unique_rebuilt: bool,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
 /// Persistent SQLite WAL history & transition store.
 pub struct HistoryStore {
     conn: Connection,
     db_path: PathBuf,
+    inserts_since_prune: usize,
 }
+
+const LAZY_PRUNE_INTERVAL_MS: i64 = 86_400_000; // 24 hours
+const LAZY_PRUNE_INSERT_THRESHOLD: usize = 1_000;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS commands (
@@ -153,7 +180,6 @@ CREATE TABLE IF NOT EXISTS commands (
 CREATE INDEX IF NOT EXISTS idx_commands_cwd_ts    ON commands (cwd, ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_repo_ts   ON commands (repo_root, ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_ts        ON commands (ts_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_commands_raw_ts    ON commands (cmd_raw, ts_ms DESC);
 
 CREATE TABLE IF NOT EXISTS transitions (
     scope_kind    INTEGER NOT NULL,
@@ -196,6 +222,11 @@ CREATE TABLE IF NOT EXISTS imports (
     imported_at   INTEGER NOT NULL,
     row_count     INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key           TEXT PRIMARY KEY,
+    value         TEXT NOT NULL
+);
 "#;
 
 impl HistoryStore {
@@ -216,7 +247,8 @@ impl HistoryStore {
 
         conn.busy_timeout(Duration::from_millis(500))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -225,6 +257,7 @@ impl HistoryStore {
         let store = Self {
             conn,
             db_path: db_path.to_path_buf(),
+            inserts_since_prune: 0,
         };
         store.ensure_unique_commands_populated()?;
         Ok(store)
@@ -233,10 +266,12 @@ impl HistoryStore {
     /// Open an in-memory SQLite database (for `--ephemeral` sessions or fallback).
     pub fn open_in_memory() -> Result<Self, HistoryError> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self {
             conn,
             db_path: PathBuf::from(":memory:"),
+            inserts_since_prune: 0,
         })
     }
 
@@ -379,6 +414,7 @@ impl HistoryStore {
         }
 
         tx.commit()?;
+        self.inserts_since_prune = self.inserts_since_prune.saturating_add(1);
 
         Ok(Some(RecentCommand {
             cmd_raw: clean,
@@ -893,6 +929,204 @@ impl HistoryStore {
             .conn
             .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?)
     }
+
+    /// Collect row counts, timestamp bounds, and on-disk `.db` + `.db-wal` byte sizes (`history stats`).
+    pub fn stats(&self) -> Result<HistoryStats, HistoryError> {
+        let commands_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+        let unique_commands_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM unique_commands", [], |r| r.get(0))?;
+        let transitions_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM transitions", [], |r| r.get(0))?;
+        let (oldest_ts_ms, newest_ts_ms): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT MIN(ts_ms), MAX(ts_ms) FROM commands",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let last_pruned_at_ms = self.get_meta_i64("last_pruned_at")?;
+        let (db_bytes, wal_bytes) = self.disk_usage_bytes();
+
+        Ok(HistoryStats {
+            commands_count,
+            unique_commands_count,
+            transitions_count,
+            db_bytes,
+            wal_bytes,
+            oldest_ts_ms,
+            newest_ts_ms,
+            last_pruned_at_ms,
+        })
+    }
+
+    /// Run lazy periodic maintenance at most once every 24h or 1,000 recorded commands (`FR-10`).
+    pub fn maybe_lazy_prune(
+        &mut self,
+        now_ms: i64,
+        history_cfg: &HistoryConfig,
+        predict_cfg: &PredictConfig,
+    ) -> Result<Option<PruneReport>, HistoryError> {
+        if !history_cfg.auto_prune {
+            return Ok(None);
+        }
+        let last_pruned = self.get_meta_i64("last_pruned_at")?.unwrap_or(0);
+        let due_by_time = last_pruned == 0 || (now_ms - last_pruned) >= LAZY_PRUNE_INTERVAL_MS;
+        let due_by_inserts = self.inserts_since_prune >= LAZY_PRUNE_INSERT_THRESHOLD;
+        if !due_by_time && !due_by_inserts {
+            return Ok(None);
+        }
+        let report = self.prune(now_ms, history_cfg, predict_cfg, false)?;
+        Ok(Some(report))
+    }
+
+    /// Enforce retention caps (`max_age_days`, `max_commands`, decay-floor transition pruning,
+    /// `max_transitions`), resync `unique_commands` if rows were removed, and reclaim freed pages.
+    pub fn prune(
+        &mut self,
+        now_ms: i64,
+        history_cfg: &HistoryConfig,
+        predict_cfg: &PredictConfig,
+        full_vacuum: bool,
+    ) -> Result<PruneReport, HistoryError> {
+        let (db_before, wal_before) = self.disk_usage_bytes();
+        let bytes_before = db_before + wal_before;
+        let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
+
+        let tx = self.conn.transaction()?;
+        let mut commands_deleted = 0usize;
+
+        // 1. Prune raw `commands` older than `max_age_days`.
+        if history_cfg.max_age_days > 0 {
+            let cutoff_ms = now_ms.saturating_sub(
+                (history_cfg.max_age_days as i64).saturating_mul(86_400_000),
+            );
+            commands_deleted +=
+                tx.execute("DELETE FROM commands WHERE ts_ms < ?1", params![cutoff_ms])?;
+        }
+
+        // 2. Cap raw `commands` at `max_commands` (keeping newest).
+        if history_cfg.max_commands > 0 {
+            let remaining: i64 =
+                tx.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+            if remaining as usize > history_cfg.max_commands {
+                commands_deleted += tx.execute(
+                    "DELETE FROM commands
+                     WHERE id NOT IN (
+                         SELECT id FROM commands ORDER BY ts_ms DESC, id DESC LIMIT ?1
+                     )",
+                    params![history_cfg.max_commands as i64],
+                )?;
+            }
+        }
+
+        // 3. Prune stale `transitions` whose lazily-decayed weight has fallen below `min_transition_weight`.
+        let mut transitions_deleted = 0usize;
+        if history_cfg.min_transition_weight > 0.0 {
+            let stale_rowids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, decayed_count, last_ts_ms FROM transitions",
+                )?;
+                let mut dead = Vec::new();
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let w: f64 = row.get(1)?;
+                    let last_ts: i64 = row.get(2)?;
+                    let dt = (now_ms - last_ts).max(0) as f64;
+                    let eff = w * (-lambda * dt).exp();
+                    if eff < history_cfg.min_transition_weight {
+                        dead.push(rowid);
+                    }
+                }
+                dead
+            };
+
+            if !stale_rowids.is_empty() {
+                let mut del_stmt = tx.prepare("DELETE FROM transitions WHERE rowid = ?1")?;
+                for rid in stale_rowids {
+                    transitions_deleted += del_stmt.execute(params![rid])?;
+                }
+            }
+        }
+
+        // 4. Enforce hard `max_transitions` ceiling (dropping lowest decayed_count / oldest).
+        if history_cfg.max_transitions > 0 {
+            let tr_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM transitions", [], |r| r.get(0))?;
+            if tr_count as usize > history_cfg.max_transitions {
+                let excess = tr_count - history_cfg.max_transitions as i64;
+                transitions_deleted += tx.execute(
+                    "DELETE FROM transitions
+                     WHERE rowid IN (
+                         SELECT rowid FROM transitions
+                         ORDER BY decayed_count ASC, last_ts_ms ASC
+                         LIMIT ?1
+                     )",
+                    params![excess],
+                )?;
+            }
+        }
+
+        // Update maintenance bookmark.
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('last_pruned_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_ms.to_string()],
+        )?;
+        tx.commit()?;
+
+        // 5. Resync `unique_commands` whenever any raw commands were removed.
+        let unique_rebuilt = commands_deleted > 0;
+        if unique_rebuilt {
+            self.rebuild_unique_commands()?;
+        }
+
+        // 6. Reclaim freed SQLite pages and truncate oversized WAL files without stalling tabs.
+        if full_vacuum {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        } else {
+            if commands_deleted > 0 || transitions_deleted > 0 {
+                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(256);");
+            }
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        self.inserts_since_prune = 0;
+        let (db_after, wal_after) = self.disk_usage_bytes();
+        Ok(PruneReport {
+            commands_deleted,
+            transitions_deleted,
+            unique_rebuilt,
+            bytes_before,
+            bytes_after: db_after + wal_after,
+        })
+    }
+
+    fn get_meta_i64(&self, key: &str) -> Result<Option<i64>, HistoryError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| s.parse::<i64>().ok()))
+    }
+
+    fn disk_usage_bytes(&self) -> (u64, u64) {
+        if self.db_path == Path::new(":memory:") {
+            return (0, 0);
+        }
+        let db = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+        let wal = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        (db, wal)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1203,5 +1437,70 @@ mod tests {
         assert_eq!(up.len(), 2);
         assert_eq!(up[0].cmd, "git diff");
         assert_eq!(up[1].cmd, "git status");
+    }
+
+    #[test]
+    fn prunes_old_commands_enforces_caps_and_drops_decayed_transitions() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("prune.db");
+        let mut cfg = Config::default_for_tests(db.clone());
+        cfg.history.max_commands = 3;
+        cfg.history.max_age_days = 30;
+        cfg.history.min_transition_weight = 0.01;
+        cfg.history.max_transitions = 100;
+
+        let mut store = HistoryStore::open(&db).unwrap();
+        let now_ms: i64 = 1_800_000_000_000;
+        let old_ts = now_ms - 120 * 86_400_000; // 120 days old (decayed weight < 0.01 at 14d half-life!)
+
+        // Old transition that will decay below 0.01 and exceed max_age_days.
+        let old1 = store
+            .record_command("s1", old_ts, "/w", None, "ancient_a", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap()
+            .unwrap();
+        store
+            .record_command("s1", old_ts + 1000, "/w", None, "ancient_b", 0, 10, &[old1], &cfg.history, &cfg.predict)
+            .unwrap();
+
+        // 4 recent commands (exceeds max_commands = 3 by 1) with a fresh transition.
+        let mut recent = Vec::new();
+        for (i, cmd) in ["cmd1", "cmd2", "cmd3", "cmd4"].iter().enumerate() {
+            let r = store
+                .record_command(
+                    "s1",
+                    now_ms - 10_000 + (i as i64) * 1000,
+                    "/w",
+                    None,
+                    cmd,
+                    0,
+                    10,
+                    &recent,
+                    &cfg.history,
+                    &cfg.predict,
+                )
+                .unwrap()
+                .unwrap();
+            recent.push(r);
+        }
+
+        let report = store.prune(now_ms, &cfg.history, &cfg.predict, true).unwrap();
+        // 2 expired ancient commands + 1 oldest excess recent command = 3 deleted, leaving 3.
+        assert_eq!(report.commands_deleted, 3);
+        assert!(report.unique_rebuilt);
+        assert!(report.transitions_deleted >= 2); // Ancient decayed transitions removed!
+
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.commands_count, 3);
+        assert_eq!(stats.last_pruned_at_ms, Some(now_ms));
+
+        // Ancient commands are gone from unique_commands too.
+        let up = store
+            .query_up_history("/w", None, "ancient", ScopeFilter::Auto, &ActivePlaybook::default(), 10)
+            .unwrap();
+        assert!(up.is_empty());
+
+        // Lazy prune skips immediately when already pruned within 24h.
+        let skipped = store.maybe_lazy_prune(now_ms + 60_000, &cfg.history, &cfg.predict).unwrap();
+        assert!(skipped.is_none());
     }
 }

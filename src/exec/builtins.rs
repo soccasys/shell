@@ -556,6 +556,8 @@ fn builtin_history(
     match args.first().map(String::as_str) {
         Some("import") => builtin_history_import(&args[1..], state, store),
         Some("export") => builtin_history_export(&args[1..], state, store),
+        Some("stats") => builtin_history_stats(store),
+        Some("prune") => builtin_history_prune(&args[1..], state, store),
         Some("search") => {
             let query = args[1..].join(" ");
             let cwd = canonical_dir_string(&state.cwd);
@@ -695,5 +697,74 @@ fn builtin_history_export(
             eprintln!("history export: {e}");
             BuiltinOutcome::code(1)
         }
+    }
+}
+
+fn builtin_history_stats(store: &HistoryStore) -> BuiltinOutcome {
+    match store.stats() {
+        Ok(s) => {
+            let total = s.db_bytes + s.wal_bytes;
+            println!("history database: {}", store.db_path().display());
+            println!("  commands:        {}", s.commands_count);
+            println!("  unique entries:  {}", s.unique_commands_count);
+            println!("  transitions:     {}", s.transitions_count);
+            println!(
+                "  disk usage:      {} (db {}, wal {})",
+                format_bytes(total),
+                format_bytes(s.db_bytes),
+                format_bytes(s.wal_bytes)
+            );
+            if let Some(ts) = s.last_pruned_at_ms {
+                let age_h = (crate::history::now_epoch_ms() - ts).max(0) / 3_600_000;
+                println!("  last pruned:     {age_h}h ago");
+            } else {
+                println!("  last pruned:     never");
+            }
+            BuiltinOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("history stats: {e}");
+            BuiltinOutcome::code(1)
+        }
+    }
+}
+
+fn builtin_history_prune(
+    args: &[String],
+    state: &ShellState,
+    store: &mut HistoryStore,
+) -> BuiltinOutcome {
+    let full_vacuum = args.iter().any(|a| a == "--vacuum");
+    let now = crate::history::now_epoch_ms();
+    match store.prune(now, &state.history_cfg, &state.predict_cfg, full_vacuum) {
+        Ok(r) => {
+            let reclaimed = r.bytes_before.saturating_sub(r.bytes_after);
+            println!(
+                "pruned {} commands and {} stale transitions (disk: {} -> {}, reclaimed {})",
+                r.commands_deleted,
+                r.transitions_deleted,
+                format_bytes(r.bytes_before),
+                format_bytes(r.bytes_after),
+                format_bytes(reclaimed)
+            );
+            BuiltinOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("history prune: {e}");
+            BuiltinOutcome::code(1)
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }

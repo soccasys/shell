@@ -60,6 +60,9 @@ fn main() -> Result<ExitCode> {
 
     // Interactive REPL with inline `ratatui` prompt (`FR-6`–`FR-24`).
     install_terminal_panic_hook();
+    if !cfg.ephemeral {
+        let _ = history.maybe_lazy_prune(now_epoch_ms(), &cfg.history, &cfg.predict);
+    }
     let mut state = ShellState::from_env(&cfg, "shell".into(), Vec::new(), true);
 
     if !cfg.no_rc
@@ -139,6 +142,7 @@ fn main() -> Result<ExitCode> {
                     if recent_session.len() > 8 {
                         recent_session.remove(0);
                     }
+                    let _ = history.maybe_lazy_prune(now_epoch_ms(), &cfg.history, &cfg.predict);
                 }
 
                 if let Some(code) = state.exit_requested {

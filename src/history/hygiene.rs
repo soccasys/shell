@@ -95,6 +95,11 @@ mod tests {
             suppress_exit_127_predictions: true,
             redact_mode: mode,
             extra_redact_patterns: Vec::new(),
+            max_commands: 100_000,
+            max_age_days: 365,
+            max_transitions: 200_000,
+            min_transition_weight: 0.01,
+            auto_prune: true,
         }
     }
 
