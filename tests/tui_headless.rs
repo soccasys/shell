@@ -34,6 +34,7 @@ fn sample_ctx() -> PromptContext {
         has_repo: true,
         has_project_playbook: true,
         now_ms: 1_000_000,
+        prompt_symbol: "$".into(),
     }
 }
 
@@ -89,6 +90,7 @@ fn renders_prompt_chrome_ghost_suggestion_and_up_down_drawers() {
     let (text, buf) = render_inline_text(&app, 100, 4);
     assert!(text.contains("~/projects/shell"));
     assert!(text.contains("main*"));
+    assert!(text.contains("$ git "));
     assert!(text.contains("2 bg"));
     assert!(text.contains("3.2s"));
     assert!(text.contains("exit 1"));

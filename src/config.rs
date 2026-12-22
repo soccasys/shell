@@ -139,6 +139,8 @@ pub struct PromptConfig {
     pub git_status: bool,
     pub git_timeout_ms: u64,
     pub duration_threshold_ms: u64,
+    /// Prompt symbol prefix (default `"$"` for normal users, `"#"` for root).
+    pub symbol: String,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +218,7 @@ struct RawPromptConfig {
     git_status: Option<bool>,
     git_timeout_ms: Option<u64>,
     duration_threshold_ms: Option<u64>,
+    symbol: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -397,6 +400,11 @@ impl Config {
                 git_status: raw.prompt.git_status.unwrap_or(true),
                 git_timeout_ms,
                 duration_threshold_ms: raw.prompt.duration_threshold_ms.unwrap_or(2_000),
+                symbol: raw
+                    .prompt
+                    .symbol
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(default_prompt_symbol),
             },
             ui: UiConfig {
                 max_drawer_rows: raw.ui.max_drawer_rows.unwrap_or(6),
@@ -451,6 +459,7 @@ impl Config {
                 git_status: true,
                 git_timeout_ms: 50,
                 duration_threshold_ms: 2_000,
+                symbol: "$".to_string(),
             },
             ui: UiConfig {
                 max_drawer_rows: 6,
@@ -570,6 +579,14 @@ fn expand_tilde_path(p: &Path, home: Option<&Path>) -> PathBuf {
     match p.to_str() {
         Some(s) => expand_tilde_str(s, home),
         None => p.to_path_buf(),
+    }
+}
+
+fn default_prompt_symbol() -> String {
+    if unsafe { libc::geteuid() } == 0 {
+        "#".to_string()
+    } else {
+        "$".to_string()
     }
 }
 

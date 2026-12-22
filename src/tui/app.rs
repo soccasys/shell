@@ -47,6 +47,17 @@ pub struct PromptContext {
     pub has_repo: bool,
     pub has_project_playbook: bool,
     pub now_ms: i64,
+    pub prompt_symbol: String,
+}
+
+impl PromptContext {
+    pub fn symbol(&self) -> &str {
+        if self.prompt_symbol.is_empty() {
+            "$"
+        } else {
+            &self.prompt_symbol
+        }
+    }
 }
 
 /// Pure, headless-testable state for the inline prompt, drawers, and modals.

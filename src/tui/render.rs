@@ -163,13 +163,22 @@ where
         _ => theme::ACCENT_GREEN,
     };
 
+    let sym = app.ctx.symbol();
+    let sym_prefix = format!("{sym} ");
+    let prefix_width = UnicodeWidthStr::width(sym_prefix.as_str());
+    let cont_prefix = format!("{:>width$}", "· ", width = prefix_width);
+
     let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(visible_rows);
     for row_idx in 0..visible_rows {
         let line_idx = start_line + row_idx;
         let Some(mut spans) = highlighted.get(line_idx).cloned() else {
             break;
         };
-        let prefix = if line_idx == 0 { "❯ " } else { "· " };
+        let prefix = if line_idx == 0 {
+            sym_prefix.clone()
+        } else {
+            cont_prefix.clone()
+        };
         let mut row = Vec::with_capacity(spans.len() + 2);
         row.push(Span::styled(
             prefix,
@@ -183,7 +192,7 @@ where
         if line_idx == 0
             && let Some(ghost) = app.visible_ghost_suffix()
         {
-            let used_w = 2 + UnicodeWidthStr::width(app.buffer.as_str());
+            let used_w = prefix_width + UnicodeWidthStr::width(app.buffer.as_str());
             let avail = (area.width as usize).saturating_sub(used_w);
             if avail > 0 {
                 row.push(Span::styled(
@@ -198,7 +207,7 @@ where
     frame.render_widget(Paragraph::new(rendered_lines), area);
 
     // Position hardware cursor inside composer.
-    let cx = area.x + (2 + cursor_col).min(area.width.saturating_sub(1) as usize) as u16;
+    let cx = area.x + (prefix_width + cursor_col).min(area.width.saturating_sub(1) as usize) as u16;
     let cy = area.y + (cursor_line.saturating_sub(start_line) as u16).min(area.height - 1);
     frame.set_cursor_position((cx, cy));
 }

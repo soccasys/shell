@@ -157,6 +157,7 @@ pub fn run_prompt_turn(
         has_repo: repo_root_str.is_some(),
         has_project_playbook: !playbook.is_empty(),
         now_ms: now_epoch_ms(),
+        prompt_symbol: cfg.prompt.symbol.clone(),
     };
 
     let mut app = PromptApp::new(cfg.ui.clone(), ctx);
@@ -374,7 +375,11 @@ fn print_committed_prompt(ctx: &PromptContext, cmd: &str) -> io::Result<()> {
             ctx.last_status
         )?;
     }
-    writeln!(stdout, "\n\x1b[1;38;2;110;215;130m❯\x1b[0m {cmd}")?;
+    writeln!(
+        stdout,
+        "\n\x1b[1;38;2;110;215;130m{}\x1b[0m {cmd}",
+        ctx.symbol()
+    )?;
     stdout.flush()
 }
 
