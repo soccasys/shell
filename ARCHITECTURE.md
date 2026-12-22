@@ -168,7 +168,7 @@ Before any executed command touches SQLite:
 
 ### 5.2 SQLite WAL Schema
 
-SQLite runs with `PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500; PRAGMA foreign_keys = ON;` so concurrent terminal sessions read and write simultaneously without blocking or corrupting state, and deleted pages can be reclaimed incrementally without full-database locks (`FR-10`, `NFR-4`, `NFR-6`).
+SQLite runs with `PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 2000; PRAGMA foreign_keys = ON;`, checks existing pragmas/tables read-only on `open()` so simultaneous shell startups take zero write locks, and executes **every** write transaction with `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`) so SQLite honors `busy_timeout` instead of aborting mid-transaction on read→write lock upgrades (`FR-10`, `NFR-4`, `NFR-6`).
 
 ```sql
 -- Raw execution log (one row per recorded command; feeds deduplicated Up-history, Ctrl+R, and Markov rebuilds)
@@ -391,7 +391,7 @@ Handling growing/shrinking drawers inside `Viewport::Inline` without corrupting 
 3. **Clean Pre-Execution Commit (`§3.7`):** On `Enter` (complete command), the inline host:
    - Clears the entire inline viewport region cleanly (`clear()` + cursor-to-origin + erase-to-end-of-screen).
    - Leaves raw mode and disables bracketed paste.
-   - Prints one crisp, static committed prompt + command line (e.g., `~/proj main ❯ git status`) directly to native scrollback followed by `\n`.
+   - Prints one crisp, static committed prompt + command line (e.g., `~/proj main\n$ git status`) directly to native scrollback followed by `\n`.
    - Hands the clean TTY directly to `exec::runner`.
 4. **Full-Screen Modals (`Ctrl+R` & `F1`):** Entering `FuzzySearchModal` or `HelpModal` temporarily saves the inline prompt state, enters the alternate screen (`EnterAlternateScreen`), paints a centered borderless `BG_SURFACE` card with a left `┃` accent rail over a dimmed `BG_CANVAS` backdrop, and leaves the alternate screen on `Esc`/`Enter`—immediately redrawing the inline prompt in place with zero scrollback pollution.
 
@@ -463,6 +463,7 @@ min_ghost_confidence = 0.25                     # Minimum confidence to display 
 git_status = true                               # Show Git branch & dirty indicator
 git_timeout_ms = 50                             # Hard latency cap for prompt Git inspection
 duration_threshold_ms = 2000                    # Show last command duration when >= threshold
+symbol = "$"                                    # Prompt symbol (default "$" for user, "#" for root)
 
 [ui]
 max_drawer_rows = 6                             # Max visible rows in inline Up/Down/Tab drawers

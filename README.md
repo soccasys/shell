@@ -143,6 +143,7 @@ history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubect
     ├── tui_headless.rs            # Headless ratatui TestBackend inline drawer & modal tests
     ├── invariants_proptest.rs     # Proptest fuzzing of Core Invariants #1, #9, #10
     ├── pty_e2e.rs                 # Real POSIX openpty interactive execution & Ctrl+D exit test
+    ├── concurrency_stress.rs      # Multi-thread & 8-process simultaneous SQLite WAL stress tests
     └── perf_benchmark.rs          # Opt-in 100k-row SQLite WAL latency, startup & VmRSS benchmark
 ```
 

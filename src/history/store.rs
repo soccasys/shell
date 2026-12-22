@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::config::{HistoryConfig, PredictConfig};
@@ -247,14 +247,36 @@ impl HistoryStore {
         let conn = Connection::open(db_path)?;
         let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
 
-        conn.busy_timeout(Duration::from_millis(500))?;
-        conn.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        conn.busy_timeout(Duration::from_millis(2_000))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+
+        // Read-only fast path for already-initialized WAL databases so concurrent shell launches
+        // avoid unnecessary exclusive/write locks on startup.
+        let cur_journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        let cur_auto_vac: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        if !has_meta {
+            if cur_auto_vac != 2 {
+                let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+            }
+            if !cur_journal.eq_ignore_ascii_case("wal") {
+                conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            }
+            conn.execute_batch(SCHEMA_SQL)?;
+        } else if !cur_journal.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
 
         let store = Self {
             conn,
@@ -279,16 +301,18 @@ impl HistoryStore {
 
     /// Rebuild `unique_commands` from `commands` if `commands` is non-empty and `unique_commands` is empty.
     pub fn ensure_unique_commands_populated(&self) -> Result<(), HistoryError> {
-        let cmd_cnt: i64 = self
+        let has_cmd: bool = self
             .conn
-            .query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
-        if cmd_cnt == 0 {
+            .query_row("SELECT EXISTS(SELECT 1 FROM commands)", [], |r| r.get(0))?;
+        if !has_cmd {
             return Ok(());
         }
-        let uniq_cnt: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM unique_commands", [], |r| r.get(0))?;
-        if uniq_cnt > 0 {
+        let has_uniq: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unique_commands)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_uniq {
             return Ok(());
         }
         self.rebuild_unique_commands()
@@ -342,7 +366,11 @@ impl HistoryStore {
         let norm = normalize_command(&clean);
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
 
-        let tx = self.conn.transaction()?;
+        // Use BEGIN IMMEDIATE so SQLite acquires the RESERVED lock up-front and honors
+        // busy_timeout instead of returning SQLITE_BUSY on mid-transaction read->write upgrades.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1059,7 +1087,9 @@ impl HistoryStore {
         }
 
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut cmds_imported = 0usize;
         let mut trs_imported = 0usize;
 
@@ -1163,7 +1193,9 @@ impl HistoryStore {
         }
 
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut inserted = 0usize;
         let mut recent: Vec<RecentCommand> = Vec::new();
 
@@ -1310,7 +1342,9 @@ impl HistoryStore {
         let bytes_before = db_before + wal_before;
         let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut commands_deleted = 0usize;
 
         // 1. Prune raw `commands` older than `max_age_days`.
@@ -1385,19 +1419,37 @@ impl HistoryStore {
             }
         }
 
-        // Update maintenance bookmark.
+        // Update maintenance bookmark and atomically resync `unique_commands` inside the same
+        // IMMEDIATE transaction so concurrent readers never observe partial state.
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('last_pruned_at', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![now_ms.to_string()],
         )?;
-        tx.commit()?;
 
-        // 5. Resync `unique_commands` whenever any raw commands were removed.
         let unique_rebuilt = commands_deleted > 0;
         if unique_rebuilt {
-            self.rebuild_unique_commands()?;
+            tx.execute("DELETE FROM unique_commands", [])?;
+            tx.execute(
+                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                 SELECT 0, cwd, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                 FROM commands WHERE cwd != '' GROUP BY cwd, cmd_raw",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                 SELECT 1, repo_root, cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                 FROM commands WHERE repo_root IS NOT NULL AND repo_root != '' GROUP BY repo_root, cmd_raw",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO unique_commands (scope_kind, scope_key, cmd_raw, last_ts_ms, last_exit, last_cwd, run_count, ok_run_count)
+                 SELECT 2, '', cmd_raw, MAX(ts_ms), exit_code, cwd, COUNT(*), SUM(CASE WHEN exit_code != 127 THEN 1 ELSE 0 END)
+                 FROM commands GROUP BY cmd_raw",
+                [],
+            )?;
         }
+        tx.commit()?;
 
         // 6. Reclaim freed SQLite pages and truncate oversized WAL files without stalling tabs.
         if full_vacuum {
