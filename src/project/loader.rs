@@ -264,6 +264,37 @@ impl PlaybookLoader {
                     workflow_count += 1;
                     let is_subdir_scoped = file_is_subdir || !wf.rel_dir.is_empty();
                     compile_workflow_edges(wf, is_subdir_scoped, &mut workflow_edges);
+
+                    // Automatically expose `steps[0]` as a discoverable workflow entry point
+                    // in Up, cold-start Down, and Ctrl+R (searchable by workflow name too!).
+                    if let Some(first_step) = wf.steps.first() {
+                        let start_label = format!("start {} ({} steps)", wf.name, wf.steps.len());
+                        if let Some(existing) = merged_cmds.get_mut(first_step) {
+                            match &mut existing.desc {
+                                Some(d) if !d.contains(&wf.name) => {
+                                    d.push_str(" · ");
+                                    d.push_str(&start_label);
+                                }
+                                None => existing.desc = Some(start_label),
+                                _ => {}
+                            }
+                            if !existing.tags.contains(&wf.name) {
+                                existing.tags.push(wf.name.clone());
+                            }
+                        } else if merged_cmds.len() < cfg.max_entries {
+                            cmd_order.push(first_step.clone());
+                            merged_cmds.insert(
+                                first_step.clone(),
+                                ProjectCommand {
+                                    cmd: first_step.clone(),
+                                    desc: Some(start_label),
+                                    scope_dir: effective_scope,
+                                    is_subdir_scoped,
+                                    tags: vec![wf.name.clone()],
+                                },
+                            );
+                        }
+                    }
                 }
 
                 for tr in &parsed.transitions {
@@ -340,6 +371,32 @@ impl PlaybookLoader {
                     }
                     global_wf_count += 1;
                     compile_workflow_edges(wf, false, &mut global_workflow_edges);
+
+                    if let Some(first_step) = wf.steps.first() {
+                        let start_label = format!("start {} ({} steps)", wf.name, wf.steps.len());
+                        if let Some(existing) =
+                            global_commands.iter_mut().find(|c| &c.cmd == first_step)
+                        {
+                            match &mut existing.desc {
+                                Some(d) if !d.contains(&wf.name) => {
+                                    d.push_str(" · ");
+                                    d.push_str(&start_label);
+                                }
+                                None => existing.desc = Some(start_label),
+                                _ => {}
+                            }
+                        } else if global_commands.len() < cfg.max_entries
+                            && seen_global.insert(first_step.clone())
+                        {
+                            global_commands.push(ProjectCommand {
+                                cmd: first_step.clone(),
+                                desc: Some(start_label),
+                                scope_dir: PathBuf::new(),
+                                is_subdir_scoped: false,
+                                tags: vec![wf.name.clone()],
+                            });
+                        }
+                    }
                 }
                 for tr in &parsed.transitions {
                     global_workflow_edges.push(WorkflowEdge {
@@ -691,15 +748,20 @@ desc = "Start API DB"
         let mut loader = PlaybookLoader::new();
         let pb = loader.load_for_dir(&sub, Some(root), &default_cfg());
 
-        // Hostile spoofed command skipped with warning; apps/web filtered out; subdir override wins.
+        // Hostile spoofed command skipped with warning; apps/web filtered out; subdir override wins;
+        // workflow entry step (`cargo fmt --check`) automatically registered as a discoverable entry!
         assert!(!pb.warnings.is_empty());
-        assert_eq!(pb.commands.len(), 2);
+        assert_eq!(pb.commands.len(), 3);
         assert!(pb.commands.iter().all(|c| !c.cmd.contains("evil")));
         assert!(pb.commands.iter().all(|c| c.cmd != "npm run web"));
         assert_eq!(pb.description_for("cargo test"), Some("API subdir override"));
         assert_eq!(
             pb.description_for("docker compose up -d db"),
             Some("Start API DB")
+        );
+        assert_eq!(
+            pb.description_for("cargo fmt --check"),
+            Some("start ci (3 steps)")
         );
 
         // Workflow compiled into 2 sequential edges + 3 on_fail edges.
@@ -758,5 +820,56 @@ weight = 2.5
         assert_eq!(pb.global_commands[0].cmd, "journalctl -u nginx -n 50");
         assert_eq!(pb.global_workflow_edges.len(), 1);
         assert_eq!(pb.global_workflow_edges[0].weight, 2.5);
+    }
+
+    #[test]
+    fn workflow_entry_step_is_searchable_by_workflow_name_in_fuzzy_and_cold_start_down() {
+        use crate::config::Config;
+        use crate::history::{HistoryStore, ScopeFilter};
+        use crate::predict::predict_next_commands;
+
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".shell")).unwrap();
+        fs::write(
+            tmp.path().join(PLAYBOOK_REL_PATH),
+            r#"
+[[workflows]]
+name = "pre-commit"
+steps = ["cargo fmt --check", "cargo clippy", "cargo test"]
+"#,
+        )
+        .unwrap();
+
+        let mut loader = PlaybookLoader::new();
+        let pb = loader.load_for_dir(tmp.path(), Some(tmp.path()), &default_cfg());
+        let cfg = Config::default_for_tests(tmp.path().join("h.db"));
+        let store = HistoryStore::open(&cfg.history.db_path).unwrap();
+
+        // Ctrl+R fuzzy search by workflow name finds step 1 immediately.
+        let fuzzy = store
+            .query_fuzzy("/repo", Some("/repo"), "pre-commit", ScopeFilter::Auto, &pb, 10)
+            .unwrap();
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].cmd, "cargo fmt --check");
+        assert_eq!(fuzzy[0].description.as_deref(), Some("start pre-commit (3 steps)"));
+
+        // Cold-start Down at a fresh prompt surfaces step 1 with workflow start label.
+        let down = predict_next_commands(
+            &store,
+            "/repo",
+            Some("/repo"),
+            &[],
+            "",
+            ScopeFilter::Auto,
+            &pb,
+            1000,
+            true,
+            &cfg.predict,
+            &cfg.project_commands,
+            10,
+        )
+        .unwrap();
+        assert_eq!(down[0].cmd, "cargo fmt --check");
+        assert!(down[0].reason.contains("start pre-commit (3 steps)"));
     }
 }
