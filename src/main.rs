@@ -23,10 +23,9 @@ fn main() -> Result<ExitCode> {
         eprintln!("shell: warning: {w}");
     }
 
-    let mut history = open_history_store(&cfg);
-
     // Non-interactive `-c <command>` execution (`FR-5`, `FR-24`).
     if let Some(cmd) = &cli.command {
+        let mut history = open_history_store(&cfg);
         let arg0 = cli
             .args
             .first()
@@ -44,6 +43,7 @@ fn main() -> Result<ExitCode> {
 
     // Script file execution (`shell script.sh arg1 ...`).
     if let Some(script_path) = cli.args.first() {
+        let mut history = open_history_store(&cfg);
         let content = std::fs::read_to_string(script_path)?;
         let positional = cli.args[1..].to_vec();
         let mut state = ShellState::from_env(&cfg, script_path.clone(), positional, false);
@@ -53,6 +53,7 @@ fn main() -> Result<ExitCode> {
 
     // Non-interactive piped stdin execution.
     if !io::stdin().is_terminal() {
+        let mut history = open_history_store(&cfg);
         let mut buf = String::new();
         io::stdin().read_to_string(&mut buf)?;
         let mut state = ShellState::from_env(&cfg, "shell".into(), Vec::new(), false);
@@ -63,6 +64,7 @@ fn main() -> Result<ExitCode> {
     // Interactive REPL with inline `ratatui` prompt (`FR-6`–`FR-24`).
     install_terminal_panic_hook();
     install_termination_handlers();
+    let mut history = open_history_store(&cfg);
     if !cfg.ephemeral {
         let _ = history.maybe_lazy_prune(now_epoch_ms(), &cfg.history, &cfg.predict);
     }
