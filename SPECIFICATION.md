@@ -1,6 +1,6 @@
 # Specification (What & Why)
 
-> **Status:** Planned v1.0 specification (greenfield — pre-implementation contract).
+> **Status:** v0.1.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
 
 ## Document Overview
 

@@ -1,23 +1,140 @@
 # `shell`
 
-> **Status:** Early design phase (greenfield — specification, target architecture, and testing strategy authored; implementation not yet started).
+`shell` is an interactive UNIX shell written in Rust that pairs classical bash-like command execution on the native host TTY with a calm, inline `ratatui` interface for **per-directory history** (`Up`), **contextual next-command prediction** (`Down`), and **repository-bundled project playbooks** (`.shell/commands.toml`).
 
-`shell` is an interactive UNIX shell written in Rust that pairs classical bash-like command execution on the native host TTY with a calm, inline `ratatui` interface for **per-directory history** (`Up`) and **contextual next-command prediction** (`Down`).
-
-## Planned Highlights (Target v1 Scope)
+## Highlights
 
 - **Native TTY + Inline `ratatui` UX:** Runs commands directly on the host terminal with native scrollback and full interactive PTY support (`vim`, `less`, `htop`, `ssh`), rendering inline prompt chrome, live syntax highlighting, ghost autosuggestions, and candidate drawers cleanly at the cursor.
 - **Per-Directory Prefix History (`Up`):** Navigates backward through history scoped to the current canonical directory first, honoring any already-typed prefix and seamlessly falling back to repository-bundled project commands, repository history, and global history with clear scope badges (`local` / `project` / `repo` / `global`).
 - **Local Next-Command Prediction (`Down`):** Steps forward from the live prompt into the most likely next commands based on recent command sequences, normalized command-head patterns, directory/repository context, optional team-committed project workflows, recency decay, and previous exit status—offline and sub-millisecond.
 - **Repository-Bundled Project Playbooks (`.shell/commands.toml`):** Lets teams commit curated, read-only commands and multi-step workflows (with monorepo subdirectory merging and a `history export --project` generator) so newcomers immediately benefit from shared project knowledge without auto-execution risk.
 - **Classical Bash-Like Command Language:** Pipelines (`|`, `|&`), redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `&>`, `<<<`), lists (`&&`, `||`, `;`), subshells, quoting, globs, environment/shell variables, `$(...)` command substitution, basic control flow (`if`/`for`/`while`), aliases, builtins, and POSIX job control (`&`, `Ctrl+Z`, `fg`, `bg`, `jobs`).
-- **Practical Daily-Driver Ergonomics:** Context-aware inline `Tab` completion, `Ctrl+R` fuzzy history search modal, concurrent SQLite WAL multi-session history, secret redaction, exit-127 typo suppression in predictions, and one-shot `history import` from bash/zsh.
+- **Practical Daily-Driver Ergonomics:** Context-aware inline `Tab` completion, `Ctrl+R` fuzzy history search modal, `F1`/`Alt+?` help overlay, concurrent SQLite WAL multi-session history, secret redaction, exit-127 typo suppression in predictions, and one-shot `history import` from bash/zsh.
+
+## Quick Start
+
+### Prerequisites
+
+- Rust toolchain (`rustc` / `cargo` supporting Rust 2024 edition)
+- POSIX Unix OS (Linux `x86_64`/`aarch64` primary; macOS supported)
+- Optional: `git` on `PATH` for prompt dirty-state checks
+
+### Build & Run
+
+```bash
+cargo build --release
+./target/release/shell
+```
+
+### Run Tests & Lints
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+## Usage Reference
+
+### CLI Options
+
+```bash
+shell                              # Launch interactive shell
+shell -c "echo hi | tr a-z A-Z"    # Non-interactive command execution
+shell --ephemeral                  # In-memory session (no history written)
+shell --no-rc                      # Skip ~/.config/shell/rc
+shell --config /path/config.toml   # Explicit TOML config file
+shell --history-db /path/hist.db   # Custom SQLite history database path
+```
+
+### Key Interactive Shortcuts
+
+- **`Up` / `Down`:** Walk per-directory prefix history (`Up`) or predicted next commands (`Down`); inside multi-line input, moves across lines before triggering navigation.
+- **`Ctrl+G`:** Cycle active drawer/modal scope filter (`auto` → `local` → `project` → `repo` → `global`).
+- **`Right` / `End` (or `Alt+Right` / `Alt+F`):** Accept dimmed inline ghost autosuggestion (full or next word).
+- **`Tab` / `Shift+Tab`:** Context-aware completion for commands, `$VARS`, and filesystem paths.
+- **`Ctrl+R`:** Interactive fuzzy search across personal history and active `.shell/commands.toml` playbooks.
+- **`F1` / `Alt+?`:** Scrollable categorized help modal (`Esc` closes).
+- **`Shift+Enter` / `Alt+Enter` / `Ctrl+J`:** Insert literal newline for multiline editing.
+- **`Ctrl+C` / `Ctrl+D`:** Clear prompt / exit on empty prompt.
+
+### Built-In Playbook & History Commands
+
+```bash
+history 30                         # Print recent history entries
+history import --bash              # Idempotently import ~/.bash_history
+history import --zsh               # Idempotently import ~/.zsh_history
+history export --project           # Print starter .shell/commands.toml from repo history
+history export --project --out .shell/commands.toml
+```
+
+### Configuration Locations
+
+- TOML config: `$XDG_CONFIG_HOME/shell/config.toml` (default `~/.config/shell/config.toml`)
+- Optional interactive startup script: `~/.config/shell/rc`
+- History database (`0700`/`0600`): `$XDG_STATE_HOME/shell/history.db` (default `~/.local/state/shell/history.db`)
+- Repository playbooks: `<repo-root>/.shell/commands.toml` (and optional nested `<subdir>/.shell/commands.toml`)
 
 ## Documentation
 
 - [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, design principles, functional requirements (`FR-1`–`FR-24`), non-functional requirements, and explicit non-goals.
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Target layered architecture, POSIX execution & job-control pipeline, SQLite WAL schema, repository-bundled playbook discovery & sanitization, multi-signal Markov scoring equations, inline `ratatui` visual contract, and configuration schema.
-- [`TESTING.md`](TESTING.md) — Verification pyramid, planned headless & PTY test layers, ten non-negotiable Core Invariants, manual terminal QA checklist, and planned property/benchmark expansion.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, POSIX execution & job-control pipeline, SQLite WAL schema, repository-bundled playbook discovery & sanitization, multi-signal Markov scoring equations, inline `ratatui` visual contract, and configuration schema.
+- [`TESTING.md`](TESTING.md) — Verification pyramid, automated test suites, ten non-negotiable Core Invariants, manual terminal QA checklist, and planned test expansion.
+
+## Project Layout
+
+```text
+.
+├── .shell/
+│   └── commands.toml              # Dogfooded project playbook for this repo
+├── Cargo.toml
+├── LICENSE
+├── src/
+│   ├── main.rs                    # CLI dispatch, -c/script/stdin modes, interactive REPL loop
+│   ├── lib.rs                     # Public library exports
+│   ├── config.rs                  # Layered config (CLI > env > TOML > defaults) & validation
+│   ├── complete.rs                # Context-aware Tab completion (PATH, builtins, aliases, $VARS, paths)
+│   ├── lang/
+│   │   ├── mod.rs                 # Language frontend exports
+│   │   ├── ast.rs                 # Program/Pipeline/Command/Redir AST types
+│   │   ├── lexer.rs               # Span-preserving error-tolerant lexer
+│   │   ├── parser.rs              # Recursive-descent parser & multiline completeness check
+│   │   └── expand.rs              # Aliases, ~, $VAR/${VAR:-...}, $(...), globs, quote removal
+│   ├── exec/
+│   │   ├── mod.rs                 # Execution exports
+│   │   ├── runner.rs              # POSIX fork/exec/pipes/redirs/subshells/control flow
+│   │   ├── builtins.rs            # cd, export, alias, test, jobs/fg/bg, history import/export, etc.
+│   │   ├── jobs.rs                # Background & stopped job table + non-blocking reaping
+│   │   └── signals.rs             # Controlling-TTY tcsetpgrp handoff & signal hygiene
+│   ├── history/
+│   │   ├── mod.rs                 # History exports
+│   │   ├── store.rs               # Bundled SQLite WAL store (0700/0600), transitions, fuzzy search
+│   │   ├── hygiene.rs             # ignorespace & secret redaction (Skip/Scrub/Off)
+│   │   ├── git_root.rs            # Canonical realpath & upward .git root detection
+│   │   └── import.rs              # Idempotent bash & zsh history importers
+│   ├── project/
+│   │   ├── mod.rs                 # Playbook exports
+│   │   ├── sanitize.rs            # Strict control-char/ANSI/CR/BiDi/path sanitizer
+│   │   ├── loader.rs              # Mtime-cached ancestor-to-cwd .shell/commands.toml merger
+│   │   └── export.rs              # Starter .shell/commands.toml generator
+│   ├── predict/
+│   │   ├── mod.rs                 # Predictor exports
+│   │   ├── normalize.rs           # Subcommand & pipeline structural normalizer
+│   │   └── scorer.rs              # Multi-signal Markov scorer + project workflow Bayesian prior
+│   └── tui/
+│       ├── mod.rs                 # TUI exports
+│       ├── app.rs                 # Pure PromptApp state machine & editing/navigation logic
+│       ├── render.rs              # Inline viewport, drawers, Ctrl+R & F1 modal rendering
+│       ├── inline.rs              # Dynamic Viewport::Inline host loop & panic/RAII hygiene
+│       ├── highlight.rs           # Live O(L) command syntax highlighter
+│       ├── prompt_worker.rs       # Fast .git/HEAD reader & bounded dirty-status thread
+│       ├── layout.rs              # Responsive breakpoints & unicode-width truncation helpers
+│       └── theme.rs               # Obsidian/charcoal true-color surface & accent-rail palette
+└── tests/
+    ├── exec_integration.rs        # Real-binary pipelines, redirs, control flow & history CLI tests
+    ├── tui_headless.rs            # Headless ratatui TestBackend inline drawer & modal tests
+    ├── invariants_proptest.rs     # Proptest fuzzing of Core Invariants #1, #9, #10
+    └── pty_e2e.rs                 # Real POSIX openpty interactive execution & Ctrl+D exit test
+```
 
 ## License
 

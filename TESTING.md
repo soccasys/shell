@@ -1,32 +1,51 @@
 # Testing Strategy & Test Plan
 
-> **Status:** Planned v1.0 verification strategy (greenfield — pre-implementation). Test modules and suites listed below represent the target verification architecture and will be populated with verified runnable inventories as implementation lands.
+> **Status:** Implemented v0.1.0 verification suite covering unit, property, headless TUI, real subprocess, and POSIX PTY integration tests.
 
 ## 1. Testing Strategy
 
-`shell` spans three distinct risk domains: **shell language & POSIX process execution**, **statistical history/prediction accuracy under concurrent access (plus untrusted repository playbooks)**, and **inline `ratatui` terminal ergonomics**. The architecture isolates every pure subsystem (`lang`, `predict`, `project`, `complete`, `tui::app`, `tui::render`, `tui::layout`, `config`) behind trait boundaries and data-only state machines so the vast majority of verification executes headlessly in milliseconds without a real TTY, while real POSIX subprocess and pseudo-terminal (PTY) integration suites validate actual kernel process-group and terminal behavior (`NFR-7`).
+`shell` spans three distinct risk domains: **shell language & POSIX process execution**, **statistical history/prediction accuracy under concurrent access (plus untrusted repository playbooks)**, and **inline `ratatui` terminal ergonomics**. The architecture isolates every pure subsystem (`lang`, `predict`, `project`, `complete`, `tui::app`, `tui::render`, `tui::layout`, `config`) behind trait boundaries and data-only state machines so the vast majority of verification executes headlessly in milliseconds without a real TTY, while real POSIX subprocess and pseudo-terminal (`openpty`) integration suites validate actual kernel process-group and terminal behavior (`NFR-7`).
 
 ```mermaid
 flowchart BT
-    L1["Layer 1: Pure Unit & Property Tests (planned)<br/>Lexer, parser, expander, normalizer, Markov scoring,<br/>playbook sanitizer, redaction, config & layout math (zero I/O)"]
-    L2["Layer 2: Headless SQLite, Playbook & TUI Suites (planned)<br/>Temp-dir SQLite WAL concurrency, .shell/commands.toml merge,<br/>bash/zsh import, ratatui TestBackend drawers & modals"]
-    L3["Layer 3: Real POSIX Subprocess & PTY E2E (planned)<br/>Pipelines, redirections, job control, SIGINT/SIGTSTP,<br/>interactive PTY prompt handoff & scrollback hygiene"]
+    L1["Layer 1: Pure Unit & Property Tests<br/>Lexer, parser, expander, normalizer, Markov scoring,<br/>playbook sanitizer, redaction, config & layout math (zero I/O)"]
+    L2["Layer 2: Headless SQLite, Playbook & TUI Suites<br/>Temp-dir SQLite WAL concurrency, .shell/commands.toml merge,<br/>bash/zsh import, ratatui TestBackend drawers & modals"]
+    L3["Layer 3: Real POSIX Subprocess & PTY E2E<br/>Pipelines, redirections, control flow, builtins,<br/>real openpty interactive prompt handoff & Ctrl+D exit"]
     L4["Layer 4: Interactive Terminal Emulator Manual QA<br/>Real TTY apps (vim, less, htop, ssh), resize feel,<br/>dark/light/tinted terminal legibility"]
 
     L1 --> L2 --> L3 --> L4
 ```
 
-### Planned Verification Layers
+---
 
-- **Layer 1 — Pure Unit & Property Tests:** Deterministic, zero-I/O checks covering lexing/quoting/escaping, AST parsing, multiline completeness, POSIX expansion order, command-head normalization, exact mathematical invariants of the Markov scorer (decay monotonicity, scope precedence, Day-1 project workflow prior vs. Day-30 personal habit override, exit-status conditioning, cold-start fallback), `.shell/commands.toml` control-char/ANSI/BiDi sanitization, secret redaction patterns, and responsive layout/Unicode-width truncation.
-- **Layer 2 — Headless Persistence, Playbook & `TestBackend` TUI Suites:** Temp-directory SQLite WAL tests (multi-connection concurrent writes, canonical symlink directory unification, exit-127 typo suppression, idempotent bash/zsh history import), ancestor-to-cwd `.shell/commands.toml` monorepo merging, size/entry cap rejection, `history export --project` secret-free generation, and headless `ratatui::backend::TestBackend` rendering tests verifying the full `PromptApp` state machine (`Editing` ↔ `HistoryBrowse` ↔ `PredictionBrowse` ↔ `CompletionDrawer` ↔ `FuzzySearchModal` ↔ `HelpModal`), `Ctrl+G` scope cycling (`local` / `project` / `repo` / `global`), multiline Up/Down cursor safety, responsive width breakpoints (`>= 100`, `80`, `< 60`, `40×10`), and zero raw ANSI 16-color leaks.
-- **Layer 3 — Real POSIX Execution & PTY Integration Suites:** Run the compiled `shell` binary both non-interactively (`shell -c ...`) and attached to a real POSIX pseudo-terminal (`openpty`) to verify pipeline exit codes, fd redirections (`2>&1`, `&>`, `<<<`), builtins (`cd`, `export`, `alias`, `source`, `test`), `if`/`for`/`while` execution, background jobs (`&`, `jobs`, `fg`, `bg`), `Ctrl+C`/`Ctrl+Z` process-group signal routing, clean pre-execution viewport clearing, and terminal `termios` restoration on exit/signal.
+## 2. Automated Test Suites
 
-*(Automated test commands and the verified suite inventory table will be added here once the Cargo project and initial test suites exist.)*
+Run the full automated test suite and strict Clippy lints:
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+### Suite Inventory
+
+| Suite / Module | Scope & Verified Behaviors | Flagship / Property Tests |
+| :--- | :--- | :--- |
+| `src/config.rs` (unit) | Layered precedence (`CLI > env > TOML > defaults`), `~/` expansion, `deny_unknown_fields` explicit fail-fast vs. default graceful fallback, regex & numeric bounds validation | `precedence_cli_over_env_over_toml_over_defaults`, `rejects_unknown_toml_fields_on_explicit_config_and_falls_back_on_default`, `validates_bounds_and_extra_redact_regexes` |
+| `src/lang/` (unit) | Span-preserving lexing (`|&`, `2>&1`, `<<<`, nested `$(...)`, incomplete quotes/escapes/substitutions), recursive-descent AST parsing (`if`/`for`/`while`, subshells, lists, `&`), multiline completeness detection, POSIX expansion (`~`, `$VAR`, `${VAR:-default}`, `${VAR:+alt}`, `$?`, `$(...)`, unquoted globs vs. quotes/dotfiles) | `lexes_pipes_redirs_quotes_and_nested_substitutions`, `parses_if_for_while_and_subshell`, `detects_multiline_completeness`, `expands_vars_defaults_specials_tilde_and_command_subst`, `expands_globs_respecting_quotes_and_dotfiles` |
+| `src/history/` (unit) | Canonical `realpath` symlink unification & upward `.git` detection, `ignorespace` + secret redaction (`Skip` / `Scrub`), owner-only `0700`/`0600` SQLite WAL permissions, deduplicated `local → project → repo → global` `Up` ordering, exit-127 typo exclusion from transitions, concurrent multi-connection WAL writes, idempotent zsh/bash import with secret filtering | `unifies_symlinked_dirs_and_detects_git_root`, `skips_empty_leading_space_and_secrets_in_skip_mode`, `enforces_permissions_dedup_tier_order_and_exit_127_exclusion`, `supports_concurrent_multi_session_wal_writes`, `bash_and_zsh_import_are_idempotent_and_redact_secrets` |
+| `src/project/` (unit) | Strict control-char/ANSI/CR/NUL/BiDi/`..`/absolute-dir rejection, ancestor-to-cwd monorepo `.shell/commands.toml` merging with subdir override precedence, oversized file rejection, workflow sequential & `on_fail` edge compilation | `rejects_ansi_cr_nul_and_bidi_spoofing`, `merges_root_and_subdir_playbooks_and_strips_hostile_entries`, `skips_oversized_playbook_files_safely` |
+| `src/predict/` (unit) | Subcommand/env-prefix/pipeline normalization, normalized pattern generalization across varying arguments, exit-status conditioning (`ok` vs. `failed`), Day-1 project workflow prior victory vs. Day-30 personal habit override | `normalizes_subcommands_env_prefixes_and_pipelines`, `pattern_transition_exit_status_and_scope_precedence_work`, `project_workflow_prior_wins_on_day_1_and_personal_habits_outrank_by_day_30` |
+| `src/complete.rs` (unit) | Context-aware completion for builtins, aliases, `$VARS` with longest-common-prefix, and filesystem paths with dotfile gating & space escaping | `completes_builtins_vars_and_paths_with_escaping` |
+| `src/tui/` (unit) | `Up`/`Down`/`Esc` exact snapped prefix restoration, multiline Up/Down cursor-before-navigation safety, `Ctrl+G` scope cycling (`auto → local → project → repo → global`), `unicode-width` wide-character truncation, relative age & duration formatting | `up_down_symmetry_preserves_exact_snapped_prefix`, `multiline_up_down_moves_cursor_before_history_or_prediction`, `ctrl_g_cycles_scopes_including_project`, `truncates_wide_unicode_cleanly_within_column_budget` |
+| `tests/exec_integration.rs` | Compiled `shell` binary executing pipelines, `|&`, `>`, `>>`, `<<<`, `1>&2`, `if`/`for`/subshell/`$(...)`, temporary vs. exported env vars, exit codes, command-not-found `127` recovery, and `history import` CLI workflow | `executes_pipelines_redirs_herestrings_and_lists`, `executes_stderr_redirs_and_pipe_stderr`, `executes_if_for_while_subshell_and_command_subst`, `handles_env_assignments_export_aliases_and_exit_codes`, `history_import_and_export_builtins_work_via_cli` |
+| `tests/tui_headless.rs` | Headless `ratatui::backend::TestBackend` rendering of prompt chrome (cwd, dirty git, bg jobs, duration, exit badge), dimmed ghost autosuggestions (`Alt+Right`/`Right`), `Up`/`Down`/`Tab` inline drawers with left `┃`/`▎` rails, `Ctrl+R` fuzzy modal, `F1` help modal, narrow (`55`) & tiny (`30×8`) resize guards, and zero ANSI-16 color leaks | `renders_prompt_chrome_ghost_suggestion_and_up_down_drawers`, `renders_completion_drawer_fuzzy_modal_help_modal_and_narrow_tiny_guards` |
+| `tests/invariants_proptest.rs` | `proptest` fuzzing proving non-panicking lexer/parser/expander/normalizer/sanitizer/highlighter on arbitrary UTF-8, unconditional rejection of ESC/CR/NUL/BiDi payloads, and exact prefix restoration under `Up`/`Down`/`Esc` | `arbitrary_input_never_panics_language_or_highlight`, `sanitizer_always_rejects_control_ansi_and_bidi`, `up_down_esc_always_restores_exact_prefix` |
+| `tests/pty_e2e.rs` | Real POSIX `openpty` interactive session launching compiled `shell`, responding to VT100 CPR queries, executing a command through the live `Viewport::Inline` loop, and exiting cleanly on `Ctrl+D` | `interactive_pty_executes_command_and_exits_cleanly_on_ctrl_d` |
 
 ---
 
-## 2. Core Invariants
+## 3. Core Invariants
 
 Every implementation, refactor, and bug fix **must** preserve these ten non-negotiable invariants:
 
@@ -43,7 +62,7 @@ Every implementation, refactor, and bug fix **must** preserve these ten non-nego
 
 ---
 
-## 3. Manual / Interactive QA Checklist
+## 4. Manual / Interactive QA Checklist
 
 Run this checklist on a real terminal emulator (e.g., Ghostty, Alacritty, Kitty, GNOME Terminal, tmux) before releases:
 
@@ -59,14 +78,11 @@ Run this checklist on a real terminal emulator (e.g., Ghostty, Alacritty, Kitty,
 
 ---
 
-## 4. Planned Test Expansion
+## 5. Planned Test Expansion
 
-High-value automated verification to build alongside and after the v1 core suites:
+High-value verification to add as `shell` matures:
 
-1. **Property-Based Fuzzing (`proptest`):**
-   - Fuzz the lexer, parser, and word expander with arbitrary ASCII/UTF-8 strings, nested quotes, redirections, and control-flow fragments to enforce Core Invariant #9.
-   - Fuzz `PromptApp` keystroke sequences (`Up`, `Down`, `Ctrl+G`, `Esc`, `Tab`, edits, resizes) to prove Core Invariant #1 (exact prefix restoration and navigation symmetry) across arbitrary state transitions.
-   - Fuzz `normalize_command` and Markov scoring updates to verify probability normalization ($0 \le P \le 1$), decay monotonicity, and scope dominance (Core Invariant #3).
-2. **Visual Snapshot Regression Tests (`insta` + `TestBackend`):** Capture rendered inline viewport and modal buffer snapshots across `120×30`, `80×24`, `55×20` (narrow), and `40×10` (tiny) geometries to catch layout or accent-rail regressions automatically.
-3. **Latency Benchmarks (`criterion`):** Benchmark `Up` prefix search, `Down` multi-signal Markov scoring, and live syntax highlighting against a seeded `100,000`-row SQLite WAL database to continuously enforce `NFR-2` (`< 16 ms` keystroke, `< 25 ms` p99 query+render).
-4. **Cross-Platform CI Matrix:** Run Layers 1–3 across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (macOS) to guarantee POSIX portability (`NFR-1`).
+1. **Interactive PTY Job-Control Stress Suite:** Automate `Ctrl+Z` → `jobs` → `bg` → `fg` → `Ctrl+C` sequences inside `openpty` to continuously prove Core Invariant #6 across Linux and macOS.
+2. **Latency Benchmarks (`criterion`):** Benchmark `Up` prefix search, `Down` multi-signal Markov scoring, and live syntax highlighting against a seeded `100,000`-row SQLite WAL database to continuously enforce `NFR-2` (`< 16 ms` keystroke, `< 25 ms` p99 query+render).
+3. **Visual Snapshot Regression Tests (`insta` + `TestBackend`):** Lock rendered inline drawer and modal layouts across `120×30`, `80×24`, `55×20`, and `40×10` geometries.
+4. **Cross-Platform CI Matrix:** Run the full automated suite across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (macOS) in GitHub Actions.

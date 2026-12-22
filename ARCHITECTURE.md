@@ -1,6 +1,6 @@
 # Architecture (How)
 
-> **Status:** Planned v1.0 target architecture (greenfield — pre-implementation design matching [`SPECIFICATION.md`](SPECIFICATION.md)). Module paths, schemas, and data structures below define the intended implementation contract and will be kept in sync as code lands.
+> **Status:** Implemented v0.1.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
 
 ## Document Overview
 
