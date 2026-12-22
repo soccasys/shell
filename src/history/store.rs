@@ -21,6 +21,7 @@ pub enum ScopeKind {
     Repo = 1,
     Global = 2,
     Project = 3,
+    Playbook = 4,
 }
 
 impl ScopeKind {
@@ -30,6 +31,7 @@ impl ScopeKind {
             ScopeKind::Project => "project",
             ScopeKind::Repo => "repo",
             ScopeKind::Global => "global",
+            ScopeKind::Playbook => "playbook",
         }
     }
 }
@@ -503,6 +505,28 @@ impl HistoryStore {
             )?;
         }
 
+        // User-level global playbooks (`~/.config/shell/playbooks/*.toml`) sit after personal global history.
+        if include_global && results.len() < limit {
+            for gc in &playbook.global_commands {
+                if results.len() >= limit {
+                    break;
+                }
+                if !prefix.is_empty() && !gc.cmd.starts_with(prefix) {
+                    continue;
+                }
+                if seen.insert(gc.cmd.clone()) {
+                    results.push(HistoryCandidate {
+                        cmd: gc.cmd.clone(),
+                        scope: ScopeKind::Playbook,
+                        ts_ms: 0,
+                        exit_code: 0,
+                        cwd: String::new(),
+                        description: gc.desc.clone(),
+                    });
+                }
+            }
+        }
+
         Ok(results)
     }
 
@@ -737,6 +761,7 @@ impl HistoryStore {
                     ScopeKind::Project => 20,
                     ScopeKind::Repo => 12,
                     ScopeKind::Global => 0,
+                    ScopeKind::Playbook => 8,
                 };
                 Some((best + scope_bonus, cand))
             })
@@ -803,7 +828,7 @@ impl HistoryStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut tr_stmt = self.conn.prepare(
-            "SELECT ctx_key, next_cmd, raw_count
+            "SELECT ctx_key, next_cmd, raw_count, decayed_count
              FROM transitions
              WHERE scope_kind = ?1 AND scope_key = ?2
                AND ctx_order = 1 AND ctx_mode = 0 AND prev_exit_ok = 1
@@ -817,11 +842,174 @@ impl HistoryStore {
                     prev_cmd: r.get(0)?,
                     next_cmd: r.get(1)?,
                     count: r.get(2)?,
+                    weight: r.get(3)?,
+                    on_fail: false,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((commands, transitions))
+    }
+
+    /// Gather portable global commands and transitions for `history export --seed`.
+    pub fn export_global_seed_stats(
+        &self,
+        now_ms: i64,
+        since_days: u64,
+        min_count: i64,
+    ) -> Result<(Vec<ExportCommandStat>, Vec<ExportTransitionStat>), HistoryError> {
+        let cutoff_ms = if since_days > 0 {
+            now_ms.saturating_sub((since_days as i64).saturating_mul(86_400_000))
+        } else {
+            0
+        };
+        let min_c = min_count.max(1);
+
+        let mut cmd_stmt = self.conn.prepare(
+            "SELECT cmd_raw, ok_run_count
+             FROM unique_commands
+             WHERE scope_kind = 2 AND scope_key = ''
+               AND ok_run_count >= ?1 AND last_ts_ms >= ?2
+             ORDER BY ok_run_count DESC, last_ts_ms DESC
+             LIMIT 300",
+        )?;
+        let commands: Vec<ExportCommandStat> = cmd_stmt
+            .query_map(params![min_c, cutoff_ms], |r| {
+                Ok(ExportCommandStat {
+                    cmd: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut tr_stmt = self.conn.prepare(
+            "SELECT ctx_key, next_cmd, raw_count, decayed_count, prev_exit_ok
+             FROM transitions
+             WHERE scope_kind = 2 AND scope_key = ''
+               AND ctx_order = 1 AND ctx_mode = 0
+               AND raw_count >= ?1 AND last_ts_ms >= ?2
+             ORDER BY decayed_count DESC, raw_count DESC
+             LIMIT 300",
+        )?;
+        let transitions: Vec<ExportTransitionStat> = tr_stmt
+            .query_map(params![min_c, cutoff_ms], |r| {
+                let exit_ok: i64 = r.get(4)?;
+                Ok(ExportTransitionStat {
+                    prev_cmd: r.get(0)?,
+                    next_cmd: r.get(1)?,
+                    count: r.get(2)?,
+                    weight: r.get(3)?,
+                    on_fail: exit_ok == 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok((commands, transitions))
+    }
+
+    /// Idempotently import a sanitized portable TOML seed (`commands`, `workflows`, `transitions`)
+    /// into global SQLite history & transition tables (`history import --seed`).
+    pub fn import_seed_bundle(
+        &mut self,
+        source_key: &str,
+        content_hash: &str,
+        parsed: &crate::project::ParsedSeed,
+        now_ms: i64,
+        history_cfg: &HistoryConfig,
+        predict_cfg: &PredictConfig,
+    ) -> Result<(usize, usize), HistoryError> {
+        let existing_hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT last_hash FROM imports WHERE source_key = ?1",
+                params![source_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_hash.as_deref() == Some(content_hash) {
+            return Ok((0, 0));
+        }
+
+        let lambda = decay_lambda_per_ms(predict_cfg.recency_half_life_days);
+        let tx = self.conn.transaction()?;
+        let mut cmds_imported = 0usize;
+        let mut trs_imported = 0usize;
+
+        for (idx, (raw_cmd, _desc)) in parsed.commands.iter().enumerate() {
+            let clean = match filter_command(raw_cmd, history_cfg) {
+                HygieneAction::Skip => continue,
+                HygieneAction::Record(s) => s,
+            };
+            let exists_globally: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM unique_commands WHERE scope_kind = 2 AND scope_key = '' AND cmd_raw = ?1)",
+                params![clean],
+                |r| r.get(0),
+            )?;
+            if !exists_globally {
+                let ts = now_ms - (parsed.commands.len() as i64 - idx as i64) * 1000;
+                let norm = normalize_command(&clean);
+                tx.execute(
+                    "INSERT INTO commands (session_id, ts_ms, cwd, repo_root, cmd_raw, cmd_norm, exit_code, duration_ms)
+                     VALUES (?1, ?2, '', NULL, ?3, ?4, 0, 0)",
+                    params![source_key, ts, clean, norm],
+                )?;
+                upsert_unique_command(&tx, 2, "", &clean, ts, 0, "", 1)?;
+                cmds_imported += 1;
+            }
+        }
+
+        // Seed both compiled workflow steps and explicit `[[transitions]]` into global order-1 transitions.
+        let mut all_edges: Vec<(&str, &str, f64, bool)> = Vec::new();
+        for wf in &parsed.workflow_edges {
+            all_edges.push((&wf.prev_exact, &wf.next_cmd, wf.weight, wf.on_fail));
+        }
+        for tr in &parsed.transitions {
+            all_edges.push((&tr.prev, &tr.next, tr.weight, tr.on_fail));
+        }
+
+        for (raw_prev, raw_next, weight, on_fail) in all_edges {
+            let (HygieneAction::Record(prev), HygieneAction::Record(next)) = (
+                filter_command(raw_prev, history_cfg),
+                filter_command(raw_next, history_cfg),
+            ) else {
+                continue;
+            };
+            let prev_exit_ok = if on_fail { 0i64 } else { 1i64 };
+            let capped_w = weight.clamp(0.5, 3.0);
+            let prev_norm = normalize_command(&prev);
+
+            for (ctx_mode, ctx_key) in [(0i64, prev.as_str()), (1i64, prev_norm.as_str())] {
+                if ctx_key.is_empty() {
+                    continue;
+                }
+                upsert_weighted_transition(
+                    &tx,
+                    2,
+                    "",
+                    1,
+                    ctx_mode,
+                    prev_exit_ok,
+                    ctx_key,
+                    &next,
+                    now_ms,
+                    capped_w,
+                    lambda,
+                )?;
+            }
+            trs_imported += 1;
+        }
+
+        tx.execute(
+            "INSERT INTO imports (source_key, last_hash, imported_at, row_count)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(source_key) DO UPDATE SET
+                last_hash = excluded.last_hash,
+                imported_at = excluded.imported_at,
+                row_count = excluded.row_count",
+            params![source_key, content_hash, now_ms, (cmds_imported + trs_imported) as i64],
+        )?;
+        tx.commit()?;
+        Ok((cmds_imported, trs_imported))
     }
 
     /// Perform an idempotent bulk import of `(ts_ms, cmd_raw)` entries into global history & transitions.
@@ -1168,6 +1356,35 @@ fn upsert_transition(
     ts_ms: i64,
     lambda: f64,
 ) -> Result<(), rusqlite::Error> {
+    upsert_weighted_transition(
+        tx,
+        scope_kind,
+        scope_key,
+        ctx_order,
+        ctx_mode,
+        prev_exit_ok,
+        ctx_key,
+        next_cmd,
+        ts_ms,
+        1.0,
+        lambda,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_weighted_transition(
+    tx: &rusqlite::Transaction<'_>,
+    scope_kind: i64,
+    scope_key: &str,
+    ctx_order: i64,
+    ctx_mode: i64,
+    prev_exit_ok: i64,
+    ctx_key: &str,
+    next_cmd: &str,
+    ts_ms: i64,
+    add_weight: f64,
+    lambda: f64,
+) -> Result<(), rusqlite::Error> {
     let existing: Option<(f64, i64, i64)> = tx
         .query_row(
             "SELECT decayed_count, raw_count, last_ts_ms
@@ -1190,10 +1407,10 @@ fn upsert_transition(
     let (new_decayed, new_raw, new_ts) = match existing {
         Some((old_w, old_raw, old_ts)) => {
             let dt = (ts_ms - old_ts).max(0) as f64;
-            let decayed = old_w * (-lambda * dt).exp() + 1.0;
+            let decayed = old_w * (-lambda * dt).exp() + add_weight;
             (decayed, old_raw + 1, ts_ms.max(old_ts))
         }
-        None => (1.0, 1, ts_ms),
+        None => (add_weight, 1, ts_ms),
     };
 
     tx.execute(

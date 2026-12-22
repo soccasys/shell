@@ -134,20 +134,22 @@ stateDiagram-v2
   - Commands prefixed with leading whitespace (`ignorespace`) and empty/whitespace-only lines must not be persisted to history or transition statistics.
   - Commands exiting with status `127` ("command not found") must be excluded from **next-command prediction candidates** (`Down`) so typos are never suggested as workflows, while still remaining immediately recallable via `Up` so users can fix a typo on the spot.
   - Obvious inline secret assignments (such as `*_TOKEN=...`, `*_SECRET=...`, `*_KEY=...`, `*_PASSWORD=...`, or bearer authorization headers) must be detected and either skipped or scrubbed before persistence so credentials do not leak into history or predictions.
-- **FR-13 (Cold-Start History Import):**
-  - Provide a one-shot `history import` subcommand (`--bash [path]`, `--zsh [path]`) that parses standard bash and zsh history files (including zsh extended timestamps and multiline escapes) into global history and global transition statistics, eliminating the day-one cold-start gap while preserving idempotency if re-run.
+- **FR-13 (Cold-Start History & Portable Seed Import):**
+  - Provide a one-shot `history import` subcommand (`--bash [path]`, `--zsh [path]`, and `--seed [path|-]` for stdin piping over SSH) that parses standard bash/zsh history files or sanitized portable seed TOML bundles into global history and global transition statistics, eliminating the day-one cold-start gap on new machines while preserving strict idempotency if re-run.
 
-### 3.4 Repository-Bundled Project Commands & Workflows
+### 3.4 Repository-Bundled & User-Global Command Playbooks
 
-- **FR-14 (Declarative Project Command & Workflow Playbooks):**
-  - *The "Why":* Newcomers joining a project start with an empty per-directory history and lose time digging through docs or Slack for standard build, lint, test, migration, or release commands. Committing a lightweight declarative command playbook directly into the repository lets any teammate benefit immediately through `Up`, `Down`, and `Ctrl+R` without risky auto-execution.
+- **FR-14 (Declarative Project & User-Global Command Playbooks):**
+  - *The "Why":* Newcomers joining a project start with an empty per-directory history, and developers logging into a fresh SSH machine lack their everyday global toolkits (`git`, `docker`, `systemctl`, `tmux`). Committing lightweight declarative TOML playbooks—either inside a repository or in user dotfiles—delivers instant curated commands and workflows through `Up`, `Down`, and `Ctrl+R` without risky auto-execution.
   - *The "What":*
-    - When entering a directory, `shell` automatically discovers and loads read-only declarative `.shell/commands.toml` playbooks merged along the path from the Git repository root down to the current working directory (or only the current directory when outside a Git repo), with nearer subdirectory playbooks taking precedence over ancestor files.
-    - Playbooks support **curated standalone commands** (command text, optional short description, optional relative subdirectory scope for monorepos, optional tags) and **curated workflow sequences** (named ordered command steps plus optional failure-recovery follow-ups) that seed `Down`-arrow next-command transitions with a fixed low-weight prior.
-    - Bundled entries are strictly **read-only suggestions**—never auto-executed on `cd`, never modifying environment variables, never persisted into the user's personal history until explicitly run, clearly badged `project` (with their description where space permits), and strictly sanitized against control characters, terminal escape sequences, and oversized payloads.
+    - **Repository Playbooks:** When entering a directory, `shell` automatically discovers and loads read-only declarative `.shell/commands.toml` playbooks merged along the path from the Git repository root down to the current working directory (or only the current directory when outside a Git repo), with nearer subdirectory playbooks taking precedence over ancestor files.
+    - **User-Global Playbooks:** `shell` additionally loads optional read-only `*.toml` role/toolkit playbooks from `$XDG_CONFIG_HOME/shell/playbooks/` (default `~/.config/shell/playbooks/`, badged `playbook`) at the lowest priority tier (below personal history and repo `project` playbooks) so portable dotfiles toolkits work cleanly on fresh SSH hosts.
+    - Playbooks share one unified TOML format supporting **curated standalone commands** (`[[commands]]`), **curated workflow sequences** (`[[workflows]]`), and **portable weighted transitions** (`[[transitions]]`) that seed `Down`-arrow next-command transitions with a fixed low-weight prior.
+    - Bundled entries are strictly **read-only suggestions**—never auto-executed on `cd`, never modifying environment variables, never persisted into the user's personal history until explicitly run, clearly badged (`project` or `playbook`), and strictly sanitized against control characters, terminal escape sequences, and oversized payloads.
     - Personal history always outranks bundled entries in `Up`, and repeated personal command sequences naturally outrank bundled workflow priors in `Down`.
-- **FR-15 (Project Playbook Authoring Helper):**
-  - Provide a built-in `history export --project` subcommand that inspects the user's already secret-redacted history and frequent 2–3 step sequences for the current repository/directory and emits a clean starter `.shell/commands.toml` ready for review and version control.
+- **FR-15 (Playbook & Portable SSH Seed Export Helper):**
+  - Provide `history export --project [--out <path>]` to generate a starter `.shell/commands.toml` from already secret-redacted repository history and frequent 2–3 step sequences.
+  - Provide `history export --seed [--tools a,b,c] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` to emit a filtered, portable, host-path-stripped TOML seed (excluding `/home/...`, `/Users/...`, `/tmp/...` paths by default) ready to either save into `~/.config/shell/playbooks/` or pipe directly over SSH into `shell -c "history import --seed -"`.
 
 ### 3.5 Interactive Inline TUI, Completion & Modals
 

@@ -146,3 +146,94 @@ fn history_import_and_export_builtins_work_via_cli() {
     assert!(s2.contains("disk usage:"));
     assert!(s2.contains("pruned "));
 }
+
+#[test]
+fn portable_seed_export_pipes_cleanly_into_remote_history_import_seed() {
+    use shell::config::Config;
+    use shell::history::{HistoryStore, now_epoch_ms};
+
+    let tmp = TempDir::new().unwrap();
+    let src_db = tmp.path().join("laptop.db");
+    let dst_db = tmp.path().join("remote.db");
+    let cfg = Config::default_for_tests(src_db.clone());
+    let mut store = HistoryStore::open(&src_db).unwrap();
+    let now = now_epoch_ms();
+
+    // Seed laptop DB with portable git/systemctl sequences + host-specific path noise.
+    for i in 0..3 {
+        let t = now - 50_000 + i * 5_000;
+        let r1 = store
+            .record_command("s1", t, "/home/alice/proj", None, "git status", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap()
+            .unwrap();
+        store
+            .record_command("s1", t + 1000, "/home/alice/proj", None, "git diff", 0, 10, &[r1], &cfg.history, &cfg.predict)
+            .unwrap();
+        store
+            .record_command("s1", t + 2000, "/home/alice/proj", None, "cat /home/alice/private.txt", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap();
+        store
+            .record_command("s1", t + 3000, "/home/alice/proj", None, "cargo test", 0, 10, &[], &cfg.history, &cfg.predict)
+            .unwrap();
+    }
+    drop(store);
+
+    // Export portable seed filtered to `git` from laptop DB.
+    let exp = Command::new(shell_bin())
+        .args([
+            "--no-rc",
+            "--history-db",
+            &src_db.display().to_string(),
+            "-c",
+            "history export --seed --tools git --min-count 2",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success(), "stderr: {}", String::from_utf8_lossy(&exp.stderr));
+    let seed_toml = String::from_utf8_lossy(&exp.stdout).into_owned();
+    assert!(seed_toml.contains("git status"));
+    assert!(seed_toml.contains("git diff"));
+    assert!(!seed_toml.contains("/home/alice"));
+    assert!(!seed_toml.contains("cargo test"));
+
+    // Pipe seed TOML into fresh remote DB via stdin (`history import --seed -`).
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(shell_bin())
+        .args([
+            "--no-rc",
+            "--history-db",
+            &dst_db.display().to_string(),
+            "-c",
+            "history import --seed -",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(seed_toml.as_bytes()).unwrap();
+    let imp = child.wait_with_output().unwrap();
+    assert!(imp.status.success(), "stderr: {}", String::from_utf8_lossy(&imp.stderr));
+    let imp_out = String::from_utf8_lossy(&imp.stdout);
+    assert!(imp_out.contains("imported 2 seed commands"));
+
+    // Re-importing the exact same seed is idempotent (0 new imports).
+    let mut child2 = Command::new(shell_bin())
+        .args([
+            "--no-rc",
+            "--history-db",
+            &dst_db.display().to_string(),
+            "-c",
+            "history import --seed -",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2.stdin.as_mut().unwrap().write_all(seed_toml.as_bytes()).unwrap();
+    let imp2 = child2.wait_with_output().unwrap();
+    assert!(imp2.status.success());
+    assert!(String::from_utf8_lossy(&imp2.stdout).contains("imported 0 seed commands and 0 global transitions"));
+}

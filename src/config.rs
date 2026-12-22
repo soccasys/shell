@@ -116,6 +116,10 @@ pub struct ProjectCommandsConfig {
     pub max_file_bytes: usize,
     pub max_entries: usize,
     pub prior_weight: f64,
+    /// Enable loading user-level global playbooks from `~/.config/shell/playbooks/*.toml`.
+    pub global_playbooks_enabled: bool,
+    /// Directory containing user-level global `*.toml` playbooks.
+    pub global_playbooks_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +193,8 @@ struct RawProjectCommandsConfig {
     max_file_bytes: Option<usize>,
     max_entries: Option<usize>,
     prior_weight: Option<f64>,
+    global_playbooks_enabled: Option<bool>,
+    global_playbooks_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -339,6 +345,17 @@ impl Config {
             default_rc_path(env, home.as_deref())
         };
 
+        let global_playbooks_dir = if let Some(v) = raw
+            .project_commands
+            .global_playbooks_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            expand_tilde_str(v, home.as_deref())
+        } else {
+            default_playbooks_dir(env, home.as_deref())
+        };
+
         let cfg = Self {
             history: HistoryConfig {
                 db_path,
@@ -360,6 +377,11 @@ impl Config {
                 max_file_bytes: raw.project_commands.max_file_bytes.unwrap_or(65_536),
                 max_entries: raw.project_commands.max_entries.unwrap_or(256),
                 prior_weight: raw.project_commands.prior_weight.unwrap_or(1.5),
+                global_playbooks_enabled: raw
+                    .project_commands
+                    .global_playbooks_enabled
+                    .unwrap_or(true),
+                global_playbooks_dir,
             },
             predict: PredictConfig {
                 recency_half_life_days: raw.predict.recency_half_life_days.unwrap_or(14.0),
@@ -412,6 +434,8 @@ impl Config {
                 max_file_bytes: 65_536,
                 max_entries: 256,
                 prior_weight: 1.5,
+                global_playbooks_enabled: false,
+                global_playbooks_dir: PathBuf::from("/nonexistent/playbooks"),
             },
             predict: PredictConfig {
                 recency_half_life_days: 14.0,
@@ -565,6 +589,12 @@ fn default_rc_path(env: &HashMap<String, String>, home: Option<&Path>) -> PathBu
     default_config_dir(env, home)
         .map(|d| d.join("rc"))
         .unwrap_or_else(|| PathBuf::from(".shellrc"))
+}
+
+fn default_playbooks_dir(env: &HashMap<String, String>, home: Option<&Path>) -> PathBuf {
+    default_config_dir(env, home)
+        .map(|d| d.join("playbooks"))
+        .unwrap_or_else(|| PathBuf::from(".shell-playbooks"))
 }
 
 fn default_history_db_path(env: &HashMap<String, String>, home: Option<&Path>) -> PathBuf {

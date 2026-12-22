@@ -18,8 +18,47 @@ pub enum ImportError {
         #[source]
         source: std::io::Error,
     },
+    #[error("invalid seed payload: {0}")]
+    Seed(String),
     #[error("history store error: {0}")]
     Store(#[from] HistoryError),
+}
+
+/// Import a sanitized portable TOML seed payload from raw text (file or stdin `-`).
+pub fn import_seed_str(
+    store: &mut HistoryStore,
+    source_label: &str,
+    text: &str,
+    max_bytes: usize,
+    history_cfg: &HistoryConfig,
+    predict_cfg: &PredictConfig,
+) -> Result<(usize, usize), ImportError> {
+    let hash = hash_bytes(text.as_bytes());
+    let parsed = crate::project::parse_seed_toml(text, max_bytes).map_err(ImportError::Seed)?;
+    let key = format!("seed:{source_label}");
+    Ok(store.import_seed_bundle(&key, &hash, &parsed, now_epoch_ms(), history_cfg, predict_cfg)?)
+}
+
+/// Import a portable TOML seed from a file path.
+pub fn import_seed_file(
+    store: &mut HistoryStore,
+    path: &Path,
+    max_bytes: usize,
+    history_cfg: &HistoryConfig,
+    predict_cfg: &PredictConfig,
+) -> Result<(usize, usize), ImportError> {
+    let text = fs::read_to_string(path).map_err(|source| ImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    import_seed_str(
+        store,
+        &path.display().to_string(),
+        &text,
+        max_bytes,
+        history_cfg,
+        predict_cfg,
+    )
 }
 
 /// Import a standard `~/.bash_history` file (supporting `#<unix_ts>` lines and `\` continuations).

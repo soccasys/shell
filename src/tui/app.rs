@@ -1005,6 +1005,7 @@ impl PromptApp {
         match scope {
             ScopeKind::Local => crate::tui::theme::ACCENT_GREEN,
             ScopeKind::Project => crate::tui::theme::ACCENT_BLUE,
+            ScopeKind::Playbook => crate::tui::theme::ACCENT_HEADING,
             ScopeKind::Repo => crate::tui::theme::ACCENT_YELLOW,
             ScopeKind::Global => crate::tui::theme::FG_MUTED,
         }

@@ -265,18 +265,20 @@ To guarantee `< 25 ms` p99 response even at `100,000+` rows (`NFR-2`), `Up` quer
 - Inserts entries inside a single SQLite transaction under `scope_kind = 2` (`global`, `cwd = ''`) and populates global `ctx_order ∈ {1, 2}` transitions (using `prev_exit_ok = 1` since bash/zsh history lacks exit codes).
 - Deduplicates against existing `(ts_ms, cmd_raw)` pairs so re-running `history import` is strictly idempotent.
 
-### 5.5 Repository-Bundled Project Playbooks (`.shell/commands.toml`, `FR-14`, `FR-15`)
+### 5.5 Repository-Bundled & User-Global Playbooks + Portable SSH Seeds (`FR-13`, `FR-14`, `FR-15`)
 
-To onboard newcomers immediately without compromising host security, `project` treats repository-committed playbooks as strictly **read-only, untrusted declarative data**:
+One unified declarative TOML format powers repository playbooks (`.shell/commands.toml`), user-global dotfile toolkits (`~/.config/shell/playbooks/*.toml`), and selective cross-machine SSH seed transfers (`history export --seed | ssh host 'shell -c "history import --seed -"'`):
 
-- **Ancestor-to-CWD Discovery & Monorepo Merging:**
+- **Repository Ancestor-to-CWD Discovery & Monorepo Merging:**
   - When inside a Git repository (`repo_root`), walk directories from `repo_root` down along the path to canonical `cwd`, loading any `<dir>/.shell/commands.toml` present along that chain. Outside a Git repository, check `<cwd>/.shell/commands.toml` only.
-  - Each file is cached in memory keyed by `(canonical_path, mtime, file_len)` so repeated prompts incur zero disk re-parsing.
   - Entries declared inside a nested `<subdir>/.shell/commands.toml` default their scope to `<subdir>` and override identical `cmd` entries from ancestor files; root-level entries may optionally declare `dir = "relative/subpath"` to restrict visibility to that subtree.
-- **Playbook Schema (`.shell/commands.toml`):**
+- **User-Global Playbooks (`~/.config/shell/playbooks/*.toml`):**
+  - Scans up to `32` sorted `*.toml` files in `$XDG_CONFIG_HOME/shell/playbooks` (mtime-cached, same sanitizer & size caps), surfaced as read-only `playbook`-badged suggestions right after personal global history in `Up`/`Ctrl+R` and blended at `0.55 × weight_project` in `Down` predictions.
+- **Unified Playbook & Seed Schema:**
 
 ```toml
-# Committed into a git repository for teammate onboarding (read-only suggestions; never auto-executed)
+# Committed into a repo (.shell/commands.toml), saved in ~/.config/shell/playbooks/*.toml,
+# or piped over SSH via `history export --seed | ssh box 'shell -c "history import --seed -"'`
 
 [[commands]]
 cmd = "cargo clippy --all-targets -- -D warnings"
@@ -296,13 +298,22 @@ steps = [
   "cargo test",
 ]
 on_fail = ["git diff"]        # Optional follow-up(s) suggested when a step exits non-zero
+
+[[transitions]]               # Optional weighted edges (emitted by `history export --seed`)
+prev = "systemctl restart nginx"
+next = "journalctl -u nginx -n 50"
+weight = 2.5
+on_fail = false
 ```
 
 - **Untrusted Input Sanitization & Caps (`NFR-5`):**
-  - Reject files exceeding `max_file_bytes` (default `64 KiB`) and cap total merged entries at `max_entries` (default `256` commands + `64` workflows).
-  - Reject or strip any command or description containing NUL bytes, carriage returns (`\r`), ANSI/CSI/OSC escape sequences (`\x1b`), BiDi override characters, or C0/C1 control characters (other than harmless single-line spaces/tabs or explicit `\n` inside valid multiline commands), defeating terminal-spoofing payloads.
-  - Bundled entries are **never** written to SQLite `commands` or `transitions` tables until the user explicitly executes them—preventing repo playbooks from leaking into global history or poisoning other projects.
-- **Authoring Export (`history export --project`, `FR-15`):** Queries the user's already secret-redacted personal history and top 2–3 step transitions for the current repository/directory (excluding exit-127 typos and one-off commands below a frequency threshold) and emits a clean, human-editable `.shell/commands.toml` to stdout (or `--out .shell/commands.toml`).
+  - Reject files exceeding `max_file_bytes` (default `64 KiB`; `512 KiB` for explicit `--seed` import) and cap total merged entries at `max_entries` (default `256` commands + `64` workflows + `512` transitions).
+  - Reject any command or description containing NUL bytes, carriage returns (`\r`), ANSI/CSI/OSC escape sequences (`\x1b`), BiDi override characters, or C0/C1 control characters (other than harmless spaces/tabs or explicit `\n` inside valid multiline commands), defeating terminal-spoofing payloads.
+  - Static playbook entries are **never** written to SQLite `commands` or `transitions` tables until the user explicitly executes them.
+- **Portable SSH Seed Export & Import (`FR-13`, `FR-15`):**
+  - `history export --project` extracts repo-local frequent commands and 2–3 step workflows into a starter `.shell/commands.toml`.
+  - `history export --seed [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]` exports global, secret-redacted commands and transitions while automatically excluding commands containing host-specific absolute paths (`/home/`, `/Users/`, `/tmp/`, `/var/folders/`, `/mnt/`, `/media/`, `/Volumes/`).
+  - `history import --seed [path|-]` parses, sanitizes, and idempotently seeds global SQLite `commands`, `unique_commands`, and order-1 exact+normalized `transitions` (capping imported weight at `3.0` so remote-host habits naturally take over).
 
 ---
 
@@ -434,6 +445,8 @@ enabled = true                                  # Read-only .shell/commands.toml
 max_file_bytes = 65536                          # 64 KiB cap per playbook file
 max_entries = 256                               # Max merged commands per directory chain
 prior_weight = 1.5                              # Non-decaying virtual transition weight for workflows
+global_playbooks_enabled = true                 # Read-only ~/.config/shell/playbooks/*.toml packs
+# global_playbooks_dir = "~/.config/shell/playbooks"
 
 [predict]
 recency_half_life_days = 14.0                   # Exponential decay half-life (days)

@@ -11,10 +11,12 @@ use crate::exec::jobs::JobStatus;
 use crate::exec::runner::{ControlFlow, ShellState};
 use crate::history::{
     HistoryStore, ScopeFilter, canonical_dir_string, find_git_root, import_bash_history,
-    import_zsh_history,
+    import_seed_file, import_seed_str, import_zsh_history,
 };
 use crate::lang::ShellEnvView;
-use crate::project::{ActivePlaybook, render_project_playbook};
+use crate::project::{
+    ActivePlaybook, SeedExportOptions, render_portable_seed, render_project_playbook,
+};
 
 /// Names of all recognized built-in commands (reused by `type`, syntax highlighter, and Tab completion).
 pub const BUILTIN_NAMES: &[&str] = &[
@@ -647,8 +649,48 @@ fn builtin_history_import(
                 }
             }
         }
+        Some("--seed") => {
+            const MAX_SEED_BYTES: usize = 512 * 1024;
+            let src = args.get(1).map(String::as_str).unwrap_or("-");
+            let res = if src == "-" {
+                use std::io::Read;
+                let mut text = String::new();
+                if let Err(e) = io::stdin().take(MAX_SEED_BYTES as u64 + 1).read_to_string(&mut text)
+                {
+                    eprintln!("history import --seed: failed to read stdin: {e}");
+                    return BuiltinOutcome::code(1);
+                }
+                import_seed_str(
+                    store,
+                    "stdin",
+                    &text,
+                    MAX_SEED_BYTES,
+                    &state.history_cfg,
+                    &state.predict_cfg,
+                )
+            } else {
+                let path = expand_tilde_str(src, home.as_deref());
+                import_seed_file(
+                    store,
+                    &path,
+                    MAX_SEED_BYTES,
+                    &state.history_cfg,
+                    &state.predict_cfg,
+                )
+            };
+            match res {
+                Ok((cmds, trs)) => {
+                    println!("imported {cmds} seed commands and {trs} global transitions");
+                    BuiltinOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("history import --seed: {e}");
+                    BuiltinOutcome::code(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: history import --bash [path] | --zsh [path]");
+            eprintln!("usage: history import --bash [path] | --zsh [path] | --seed [path|-]");
             BuiltinOutcome::code(2)
         }
     }
@@ -659,8 +701,12 @@ fn builtin_history_export(
     state: &ShellState,
     store: &HistoryStore,
 ) -> BuiltinOutcome {
-    if !args.iter().any(|a| a == "--project") {
-        eprintln!("usage: history export --project [--out <path>]");
+    let is_project = args.iter().any(|a| a == "--project");
+    let is_seed = args.iter().any(|a| a == "--seed");
+    if !is_project && !is_seed {
+        eprintln!(
+            "usage: history export --project [--out <path>]\n       history export --seed [--tools a,b] [--since <days>] [--min-count <N>] [--include-host-paths] [--out <path>]"
+        );
         return BuiltinOutcome::code(2);
     }
 
@@ -669,35 +715,78 @@ fn builtin_history_export(
         .find(|w| w[0] == "--out")
         .map(|w| PathBuf::from(&w[1]));
 
-    let cwd = canonical_dir_string(&state.cwd);
-    let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
-
-    match store.export_project_stats(&cwd, repo.as_deref()) {
-        Ok((cmds, trs)) => {
-            let toml_text = render_project_playbook(&cmds, &trs);
-            if let Some(p) = out_path {
-                if let Some(parent) = p.parent()
-                    && !parent.as_os_str().is_empty()
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    eprintln!("history export: {e}");
-                    return BuiltinOutcome::code(1);
+    let toml_text = if is_seed {
+        let mut opts = SeedExportOptions::default();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--tools" if i + 1 < args.len() => {
+                    opts.tools = args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    i += 2;
                 }
-                if let Err(e) = fs::write(&p, &toml_text) {
-                    eprintln!("history export: {}: {e}", p.display());
-                    return BuiltinOutcome::code(1);
+                "--since" if i + 1 < args.len() => {
+                    let raw = args[i + 1].trim_end_matches('d');
+                    if let Ok(days) = raw.parse::<u64>() {
+                        opts.since_days = days;
+                    }
+                    i += 2;
                 }
-                println!("wrote project playbook to {}", p.display());
-            } else {
-                print!("{toml_text}");
+                "--min-count" if i + 1 < args.len() => {
+                    if let Ok(n) = args[i + 1].parse::<i64>() {
+                        opts.min_count = n.max(1);
+                    }
+                    i += 2;
+                }
+                "--include-host-paths" => {
+                    opts.include_host_paths = true;
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
             }
-            BuiltinOutcome::ok()
         }
-        Err(e) => {
+        let now = crate::history::now_epoch_ms();
+        match store.export_global_seed_stats(now, opts.since_days, opts.min_count) {
+            Ok((cmds, trs)) => render_portable_seed(&cmds, &trs, &opts),
+            Err(e) => {
+                eprintln!("history export --seed: {e}");
+                return BuiltinOutcome::code(1);
+            }
+        }
+    } else {
+        let cwd = canonical_dir_string(&state.cwd);
+        let repo = find_git_root(&state.cwd).map(|p| p.to_string_lossy().into_owned());
+        match store.export_project_stats(&cwd, repo.as_deref()) {
+            Ok((cmds, trs)) => render_project_playbook(&cmds, &trs),
+            Err(e) => {
+                eprintln!("history export --project: {e}");
+                return BuiltinOutcome::code(1);
+            }
+        }
+    };
+
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
             eprintln!("history export: {e}");
-            BuiltinOutcome::code(1)
+            return BuiltinOutcome::code(1);
         }
+        if let Err(e) = fs::write(&p, &toml_text) {
+            eprintln!("history export: {}: {e}", p.display());
+            return BuiltinOutcome::code(1);
+        }
+        println!("wrote playbook to {}", p.display());
+    } else {
+        print!("{toml_text}");
     }
+    BuiltinOutcome::ok()
 }
 
 fn builtin_history_stats(store: &HistoryStore) -> BuiltinOutcome {

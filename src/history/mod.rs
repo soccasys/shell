@@ -7,7 +7,9 @@ pub mod store;
 
 pub use git_root::{canonical_dir_string, canonicalize_dir, find_git_root};
 pub use hygiene::{HygieneAction, filter_command};
-pub use import::{ImportError, import_bash_history, import_zsh_history};
+pub use import::{
+    ImportError, import_bash_history, import_seed_file, import_seed_str, import_zsh_history,
+};
 pub use store::{
     FrequencyRow, HistoryCandidate, HistoryError, HistoryStats, HistoryStore, PruneReport,
     RecentCommand, ScopeFilter, ScopeKind, TransitionRow, decay_lambda_per_ms, fuzzy_match_score,

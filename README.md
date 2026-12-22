@@ -65,14 +65,19 @@ history stats                      # Show row counts, DB + WAL disk usage, and l
 history prune [--vacuum]           # Prune expired/excess rows and decayed transitions (opt. VACUUM)
 history import --bash              # Idempotently import ~/.bash_history
 history import --zsh               # Idempotently import ~/.zsh_history
+history import --seed [path|-]     # Idempotently import portable TOML seed (supports stdin `-`)
 history export --project           # Print starter .shell/commands.toml from repo history
 history export --project --out .shell/commands.toml
+# Transfer filtered portable habits to a new SSH host (strips host-specific paths automatically):
+history export --seed --tools git,docker,systemctl,rg,tmux --since 90d \
+  | ssh newbox 'shell -c "history import --seed -"'
 ```
 
 ### Configuration Locations
 
 - TOML config: `$XDG_CONFIG_HOME/shell/config.toml` (default `~/.config/shell/config.toml`)
 - Optional interactive startup script: `~/.config/shell/rc`
+- User-level global playbooks: `$XDG_CONFIG_HOME/shell/playbooks/*.toml` (default `~/.config/shell/playbooks/*.toml`)
 - History database (`0700`/`0600`): `$XDG_STATE_HOME/shell/history.db` (default `~/.local/state/shell/history.db`)
 - Repository playbooks: `<repo-root>/.shell/commands.toml` (and optional nested `<subdir>/.shell/commands.toml`)
 

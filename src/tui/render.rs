@@ -566,8 +566,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, app: &PromptApp) {
         ("Ctrl+U / Ctrl+K / Ctrl+W", "Kill to start / end / previous word"),
         ("Ctrl+C / Ctrl+D", "Clear prompt / exit shell on empty prompt"),
         ("BUILT-IN PLAYBOOK & HISTORY COMMANDS", ""),
-        ("history import --bash|--zsh", "Idempotently seed global history & transitions"),
-        ("history export --project", "Generate starter .shell/commands.toml from repo history"),
+        ("history import --bash|--zsh|--seed", "Seed global history & transitions (or pipe via stdin `-`)"),
+        ("history export --project|--seed", "Generate .shell/commands.toml or portable SSH seed TOML"),
         ("history stats / prune [--vacuum]", "Inspect DB size & prune old commands / decayed transitions"),
         ("jobs / fg / bg", "Manage background & Ctrl+Z suspended jobs"),
     ];
@@ -620,10 +620,11 @@ fn format_history_meta(
             }
         }
         WidthTier::Wide => {
-            if item.scope == ScopeKind::Project {
+            if matches!(item.scope, ScopeKind::Project | ScopeKind::Playbook) {
+                let badge = item.scope.badge();
                 match &item.description {
-                    Some(d) => format!("{} · project", truncate_to_width(d, 30)),
-                    None => "project".to_string(),
+                    Some(d) => format!("{} · {badge}", truncate_to_width(d, 30)),
+                    None => badge.to_string(),
                 }
             } else {
                 let age = format_relative_age(item.ts_ms, now_ms);

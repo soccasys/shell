@@ -141,15 +141,30 @@ pub fn predict_next_commands(
             }
         }
 
-        // Repository-bundled workflow prior (`FR-14`, `ARCHITECTURE.md` §6.2).
-        if project_cfg.enabled
-            && matches!(scope_filter, ScopeFilter::Auto | ScopeFilter::Project)
-            && !playbook.workflow_edges.is_empty()
-            && predict_cfg.weight_project > 0.0
-            && project_cfg.prior_weight > 0.0
-        {
+        // Repository-bundled workflow prior (`FR-14`, `ARCHITECTURE.md` §6.2)
+        // plus lower-weight user-level global playbook prior (`~/.config/shell/playbooks/*.toml`).
+        let playbook_tiers: &[(&[crate::project::WorkflowEdge], ScopeKind, f64, bool)] = &[
+            (
+                &playbook.workflow_edges,
+                ScopeKind::Project,
+                predict_cfg.weight_project,
+                project_cfg.enabled && matches!(scope_filter, ScopeFilter::Auto | ScopeFilter::Project),
+            ),
+            (
+                &playbook.global_workflow_edges,
+                ScopeKind::Playbook,
+                predict_cfg.weight_project * 0.55,
+                project_cfg.global_playbooks_enabled
+                    && matches!(scope_filter, ScopeFilter::Auto | ScopeFilter::Global),
+            ),
+        ];
+
+        for &(edges, scope_kind, tier_weight, active) in playbook_tiers {
+            if !active || edges.is_empty() || tier_weight <= 0.0 || project_cfg.prior_weight <= 0.0 {
+                continue;
+            }
             let mut matched_edges: Vec<(&str, f64, &str)> = Vec::new();
-            for edge in &playbook.workflow_edges {
+            for edge in edges {
                 if edge.on_fail == prev_exit_ok {
                     continue;
                 }
@@ -165,25 +180,23 @@ pub fn predict_next_commands(
                 let subdir_mul = if edge.is_subdir_scoped { 1.15 } else { 1.0 };
                 matched_edges.push((
                     edge.next_cmd.as_str(),
-                    project_cfg.prior_weight * mode_mul * subdir_mul,
+                    project_cfg.prior_weight * edge.weight * mode_mul * subdir_mul,
                     edge.workflow_name.as_str(),
                 ));
             }
 
             if !matched_edges.is_empty() {
-                // Smooth against personal evidence mass so Day-1 newcomers see bundled workflows #1,
-                // while repeated personal runs (mass >= 3) smoothly outrank the prior.
                 let prior_denom = LAPLACE_ALPHA
                     + matched_edges.iter().map(|(_, w, _)| *w).sum::<f64>()
                     + (personal_mass_total * 0.5);
                 let trigger_label = short_trigger(&last.cmd_norm, &last.cmd_raw);
                 for (cmd, w, wf_name) in matched_edges {
-                    let contrib = predict_cfg.weight_project * (w / prior_denom);
+                    let contrib = tier_weight * (w / prior_denom);
                     accumulate(
                         &mut scores,
                         cmd,
                         contrib,
-                        ScopeKind::Project,
+                        scope_kind,
                         &trigger_label,
                         !prev_exit_ok,
                         Some(wf_name),
@@ -214,7 +227,7 @@ pub fn predict_next_commands(
                 };
                 let pct = (confidence * 100.0).round() as u32;
                 let reason = if let Some(wf) = acc.best_workflow {
-                    format!("project · {wf} · {pct}%")
+                    format!("{} · {wf} · {pct}%", acc.best_scope.badge())
                 } else if acc.best_failed {
                     format!(
                         "after failed {} · {}% · {}",
@@ -301,6 +314,35 @@ pub fn predict_next_commands(
                 if fallback.len() >= limit {
                     break;
                 }
+            }
+        }
+    }
+
+    if fallback.len() < limit
+        && project_cfg.global_playbooks_enabled
+        && matches!(scope_filter, ScopeFilter::Auto | ScopeFilter::Global)
+    {
+        for gc in &playbook.global_commands {
+            if fallback.len() >= limit {
+                break;
+            }
+            if !prefix.is_empty() && !gc.cmd.starts_with(prefix) {
+                continue;
+            }
+            if seen.insert(gc.cmd.clone()) {
+                let reason = match &gc.desc {
+                    Some(d) => format!("{d} · playbook"),
+                    None => "playbook".to_string(),
+                };
+                fallback.push(PredictionCandidate {
+                    cmd: gc.cmd.clone(),
+                    score: 0.25,
+                    confidence: 0.25,
+                    scope: ScopeKind::Playbook,
+                    reason,
+                    description: gc.desc.clone(),
+                    is_fallback: true,
+                });
             }
         }
     }
@@ -484,7 +526,10 @@ mod tests {
                 on_fail: false,
                 workflow_name: "pre-commit".into(),
                 is_subdir_scoped: false,
+                weight: 1.0,
             }],
+            global_commands: vec![],
+            global_workflow_edges: vec![],
             loaded_files: vec![],
             warnings: vec![],
         };
