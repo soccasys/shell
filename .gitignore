@@ -1,5 +1,5 @@
 /target
-Cargo.lock
+/dist
 *.db
 *.db-wal
 *.db-shm

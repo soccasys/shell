@@ -91,6 +91,10 @@ history export --seed --dir ~/projects/infra --tools git,docker,systemctl,kubect
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                 # Linux & macOS CI: cargo test --locked, clippy -D warnings
+│       └── release.yml            # Tagged v* builds (Linux x86_64/aarch64, macOS arm64), SHA256SUMS, draft Release
 ├── .shell/
 │   └── commands.toml              # Dogfooded project playbook for this repo
 ├── skills/

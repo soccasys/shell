@@ -3,6 +3,7 @@ name = "shell"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/soccasys/shell"
 readme = "README.md"
 description = "Innovative UNIX shell in Rust with inline ratatui UX, per-directory history, next-command prediction, and repository-bundled project playbooks"
 keywords = ["shell", "unix", "tui", "ratatui", "history"]

@@ -92,4 +92,3 @@ High-value verification to add as `shell` matures:
 
 1. **Interactive PTY Job-Control Stress Suite:** Automate `Ctrl+Z` → `jobs` → `bg` → `fg` → `Ctrl+C` sequences inside `openpty` to continuously prove Core Invariant #6 across Linux and macOS.
 2. **Visual Snapshot Regression Tests (`insta` + `TestBackend`):** Lock rendered inline drawer and modal layouts across `120×30`, `80×24`, `55×20`, and `40×10` geometries.
-3. **Cross-Platform CI Matrix:** Run the full automated suite across `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (macOS) in GitHub Actions.
